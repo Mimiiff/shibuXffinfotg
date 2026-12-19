@@ -6,7 +6,10 @@ Free Fire Info Bot (Telegram)
 
 Every value is wrapped in <code> so a single tap copies it.
 Single file: missing packages are installed automatically on first run.
-Env vars: BOT_TOKEN (required), INFO_API, ITEM_API, WATERMARK, FONT_PATH, PORT (Render keep-alive),
+v2 adds (all new user features are OFF until the owner switches them on in /features): /compare /ban /guild /passes /rankcard
+/lastseen /trend, inline mode, summaries, online/milestone/rank-up alerts, group tracking, referral, redeem codes, /lang,
+API settings from Telegram (/setapi ...), ONE encrypted data file (store.py, next to bot.py) with auto-backups, richer /broadcast.
+Env vars: BOT_TOKEN (required), STORE_CHAT (chat id or 'me': pinned encrypted data copy that survives redeploys), MONGO_URI, DATA_KEY (optional, keep it stable), EXTRA_BOT_TOKENS (optional), INFO_API, INFO_API_KEY, ITEM_API, WATERMARK, FONT_PATH, PORT (Render keep-alive),
           TRACK_MIN, TRACK_MAX, MAX_TRACKS_PER_USER (default 2), MAX_TRACKS_TOTAL, DATA_DIR,
           OWNER_ID (default 8536757095), MONGO_URI + MONGO_DB (optional: settings & tracking backup), see db.py
 """
@@ -34,6 +37,9 @@ if os.getenv("MONGO_URI"):  # optional: keeps /track data across restarts
     _ensure("dns", "dnspython", required=False)
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import html
 import io
 import json
@@ -41,7 +47,9 @@ import logging
 import os
 import re
 import random
+import shutil
 import threading
+import zlib
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -50,14 +58,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import httpx
 
 import db  # permanent storage (data/ffbot.db) - keep db.py next to this file
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InlineQueryResultArticle, InputMediaPhoto,
+                      InputTextMessageContent, Update)
 from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.error import Forbidden, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
+    InlineQueryHandler,
     MessageHandler,
     filters,
 )
@@ -191,9 +202,13 @@ def br_rank(code) -> str:
 
 def fail_text(e) -> str:
     """What the USER sees when a lookup fails (no technical codes)."""
-    if isinstance(e, (httpx.HTTPStatusError, ValueError)):
+    if isinstance(e, ApiConfigError):
+        return "API setup incomplete hai. Owner ko inform kar diya gaya hai."
+    if isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500 and e.response.status_code not in (401, 403, 429):
         return "Player not found. Please check the UID and try again."
-    return "The server is not responding right now. Please try again in a moment."
+    if isinstance(e, ValueError):
+        return "Player not found. Please check the UID and try again."
+    return "API down hai abhi. Thodi der baad dobara try karo. (Owner ko bata diya gaya hai)"
 
 
 def why(e) -> str:
@@ -814,14 +829,16 @@ async def fetch_player(uid, force=False):
     last = None
     for attempt in range(3):
         try:
-            r = await http().get(INFO_API, params={"uid": uid})
-            r.raise_for_status()
-            js = r.json()
+            js = await api_get(uid)
             if isinstance(js, dict) and js.get("basic_info"):
                 PLAYER_CACHE[uid] = (time.time(), js)
                 trim(PLAYER_CACHE, 300)
+                trend_add(uid, js)
                 return js
             last = ValueError(f"basic_info missing: {str(js)[:120]}")
+        except ApiConfigError as e:
+            last = e
+            break
         except httpx.HTTPStatusError as e:
             last = e
             if e.response.status_code < 500 or attempt >= 1:  # wrong UID answers the same every time
@@ -882,6 +899,7 @@ def build_player(js, nm):
         R("Title", b.get("title"), n(b.get("title"))),
         R("Prime Level", (b.get("prime_info") or {}).get("prime_level")),
         R("Booyah Pass", "Premium" if b.get("has_elite_pass") else "Normal"),
+        *_pass_row(js),
         R("Created", b.get("create_at"), fmt=ts),
         R("Last Login", b.get("last_login_at"), fmt=ts),
         R("Version", b.get("release_version")),
@@ -1147,6 +1165,7 @@ async def handle_info(msg, uid, force=False, by=None):
         log.warning("player fetch failed %s: %r", uid, e)
         await rt(msg, fail_text(e))
         return
+    await info_extras(msg, by, uid, js)  # "what changed since last time" (switch) + remember this look
     nm = await resolve_names(collect_ids(js))
     # images are rendered in the background while the details go out first
     cards_task = asyncio.create_task(build_cards_safe(js, nm)) if PIL_OK else None
@@ -1332,8 +1351,14 @@ async def router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text, uid = msg.text, update.effective_user.id
     bn_ok = lambda m: not (m.group("b") and ctx.bot.username and m.group("b").lower() != ctx.bot.username.lower())
 
-    m = OWN_RE.match(text)
+    m = ADM_RE.match(text)
     if m:
+        if bn_ok(m) and is_admin(uid):
+            note_user(update.effective_user, str(getattr(msg.chat, "type", "")))
+            await admin_cmd(update, ctx, msg, m.group("c").lower(), m.group("a") or "")
+        return
+    m = OWN_RE.match(text)
+    if m and not (m.group("c").lower() == "ban" and not is_owner(uid)):  # /ban <uid> is the Free Fire ban check for everyone but the owner
         if bn_ok(m) and is_owner(uid):
             note_user(update.effective_user, str(getattr(msg.chat, "type", "")))
             await owner_cmd(update, ctx, msg, m.group("c").lower(), m.group("a") or "")
@@ -1347,6 +1372,15 @@ async def router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if m:
         if bn_ok(m) and not await gate(update, ctx.bot, msg):
             await handle_track(update, ctx, msg, m.group("c").lower(), m.group("a"))
+        return
+    m = NEWU_RE.match(text)
+    if m:
+        if bn_ok(m):
+            await new_cmd(update, ctx, msg, m.group("c").lower(), m.group("a") or "")
+        return
+    m = NEWQ_RE.match(text)
+    if m:
+        await new_cmd(update, ctx, msg, m.group("c").lower(), m.group("u"))
         return
     m = INFO_RE.match(text)
     if m:
@@ -1389,8 +1423,10 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg or duplicate(update):
         return
+    was_new = bool(update.effective_user) and str(update.effective_user.id) not in DATA["users"]
     if await gate(update, ctx.bot, msg):
         return
+    await referral_hook(ctx.bot, update.effective_user, was_new, (ctx.args[0] if getattr(ctx, "args", None) else ""))
     cap = welcome_caption(update.effective_user, ctx.bot.username)
     if PIL_OK:
         try:
@@ -1409,7 +1445,7 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if await gate(update, ctx.bot, msg):
         return
-    await rt(msg, help_text(), parse_mode=ParseMode.HTML)
+    await rt(msg, help_text() + feature_help(update.effective_user.id), parse_mode=ParseMode.HTML)
 
 
 async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1424,6 +1460,9 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if await gate(update, ctx.bot, q=q):
         return
+    if kind == "nx":
+        await nx_cb(q, val)
+        return
     if kind in ("dt", "pf", "pt", "pa", "pd", "tl"):
         await track_cb(q, kind, val)
         return
@@ -1437,9 +1476,15 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await handle_info(q.message, val, by=q.from_user.id)
     elif kind == "ut":
         t = TRACKS.get(val)
-        if t and q.from_user.id in t["subs"]:
-            t["subs"].remove(q.from_user.id)
-            (t.get("off") or {}).pop(str(q.from_user.id), None)
+        sub = q.from_user.id
+        if q.message.chat.type != ChatType.PRIVATE:
+            if not await is_group_admin(q.get_bot(), q.message.chat.id, sub):
+                await rt(q.message, "Group admins only.")
+                return
+            sub = q.message.chat.id
+        if t and sub in t["subs"]:
+            t["subs"].remove(sub)
+            (t.get("off") or {}).pop(str(sub), None)
             if not t["subs"]:
                 TRACKS.pop(val, None)
             await tstore_save()
@@ -1453,7 +1498,6 @@ UID_RE = re.compile(r"^\d{5,13}$")
 TRACK_MIN = float(os.getenv("TRACK_MIN", "5"))
 TRACK_MAX = max(TRACK_MIN, float(os.getenv("TRACK_MAX", "10")))
 TRACK_IGNORE = [x.strip() for x in os.getenv("TRACK_IGNORE", "").split(",") if x.strip()]  # path fragments to ignore
-TRACK_FILE = os.getenv("TRACK_FILE", "tracks.json")
 MONGO_URI = os.getenv("MONGO_URI", "")
 TRACKS: dict = {}   # uid -> {"subs": [chat ids], "snap": {flat}, "name": str, "fails": int, "due": float, "busy": bool, "warned": bool}
 _TASKS: set = set()
@@ -1468,20 +1512,13 @@ def _dump():
                 "since": t.get("since", 0), "n": t.get("n", 0), "last": t.get("last", 0),
                 "color": t.get("color", 0), "guild": t.get("guild", ""), "off": t.get("off") or {},
                 "gj": t.get("gj", 0), "gl": t.get("gl", 0), "look_due": t.get("look_due", 0),
-                "sub_at": t.get("sub_at") or {},
+                "sub_at": t.get("sub_at") or {}, "sess": t.get("sess") or {}, "ms": t.get("ms") or [],
                 "log": json.dumps(t.get("log") or [], ensure_ascii=False)}
             for u, t in TRACKS.items()}
 
 
 async def tstore_load():
-    data = {}
-    try:
-        data = await db.load_tracks()
-    except Exception as e:
-        log.warning("track load failed: %r", e)
-    if not data and DATA.get("tracks"):  # local file was wiped (e.g. redeploy) -> restore the MongoDB backup
-        data = DATA["tracks"]
-        log.info("tracking restored from the settings backup")
+    data = DATA.get("tracks") or {}
     for u, t in data.items():
         try:
             _snap = json.loads(t.get("snap") or "{}")
@@ -1493,22 +1530,18 @@ async def tstore_load():
                          "sub_at": dict(t.get("sub_at") or {}),
                          "log": json.loads(t.get("log") or "[]"),
                          "mute": list(t.get("mute") or []),
+                         "sess": t.get("sess") or {}, "ms": list(t.get("ms") or []),
                          "fails": 0, "due": time.time() + random.uniform(1, tmax()), "busy": False, "warned": False}
         except Exception:
             continue
-    log.info("tracking %d player(s) (%s) | %d premium emoji", len(TRACKS), db.backend(), len(PREMIUM))
+    log.info("tracking %d player(s) | data file %s | %d premium emoji", len(TRACKS), DATA_FILE, len(PREMIUM))
 
 
 async def tstore_save():
     global _SAVE_LOCK
     _SAVE_LOCK = _SAVE_LOCK or asyncio.Lock()
     async with _SAVE_LOCK:
-        payload = _dump()
-        try:
-            await db.save_tracks(payload)
-        except Exception as e:
-            log.warning("track save failed: %r", e)
-        DATA["tracks"] = payload
+        DATA["tracks"] = _dump()
         STORE.touch()
 
 
@@ -1550,17 +1583,25 @@ def diff_snap(old, new, mute=()):
 
 
 # ───────── premium (custom) emoji — optional ─────────
-# Emoji ids come from db.py (imported from emoji.txt, stored in data/ffbot.db). Anything missing falls back to
-# the normal emoji, so the bot never breaks. (Custom emoji render only if Telegram allows them for your bot.)
-def _load_premium():
+# Emoji ids come from emoji.txt (imported on every start) and are kept inside the encrypted data file.
+# Anything missing falls back to the normal emoji, so the bot never breaks.
+# (Custom emoji render only if Telegram allows them for your bot.)
+PREMIUM: dict = {}
+
+
+def load_emojis():
+    """emoji.txt (+ an old ffbot.db, if one is lying around) -> DATA['emojis'] -> PREMIUM."""
+    store = DATA.setdefault("emojis", {})
     try:
-        return db.get_emojis()  # emoji.txt is imported into the DB automatically
+        if os.path.exists(db.EMOJI_FILE):
+            with open(db.EMOJI_FILE, encoding="utf-8") as f:
+                store.update(db.parse_emoji_text(f.read()))
+        if os.path.exists(db.DB_FILE):  # old sqlite storage: read once, from now on it lives in the data file
+            store.update(db.get_emojis())
     except Exception as e:
         log.warning("premium emoji map ignored: %r", e)
-        return {}
-
-
-PREMIUM = _load_premium()
+    PREMIUM.clear()
+    PREMIUM.update(store)
 
 
 def em(e: str) -> str:
@@ -1617,6 +1658,9 @@ CATS = [
     ("prof", "✏️", "Name & Bio"),
     ("look", "🎒", "Outfit"),
     ("guild", "🛡", "Guild"),
+    ("online", "🟢", "Online / Offline"),
+    ("mile", "🏁", "Milestones"),
+    ("rankup", "🏆", "Rank-Up"),
     ("misc", "🔧", "Pet & Other"),
 ]
 CAT = {k: (e, n) for k, e, n in CATS}
@@ -1941,6 +1985,8 @@ async def notify_changes(app, uid, rows, now, cards=None):
         mine_rows = [r for r in rows if r[0] not in off]
         if mine_rows and in_quiet(chat_id):
             continue  # quiet hours: still saved in Details
+        if mine_rows and sum_mode(chat_id):
+            continue  # daily / weekly summary instead of a ping: still saved in Details
         if mine_rows:
             ok, warn = alert_allow(chat_id)
             if warn:
@@ -1963,7 +2009,6 @@ async def poll_one(app, uid):
         js = await fetch_once(uid)
     except Exception as e:
         t["fails"] += 1
-        DATA["stats"]["api_fail"] = DATA["stats"].get("api_fail", 0) + 1
         if t["fails"] in (1, 5, 30):
             log.warning("track %s fetch failed (%d): %r", uid, t["fails"], e)
         if t["fails"] >= 30 and not t["warned"]:
@@ -2012,6 +2057,10 @@ async def poll_one(app, uid):
                     snap.pop(k, None)
     else:
         t["look_due"] = now + oscan()
+    try:  # online/offline, milestone, rank-up alerts + summary bookkeeping (each part is behind its own switch)
+        await special_alerts(app, uid, t, old, snap, now)
+    except Exception as e:
+        log.warning("special alerts failed %s: %r", uid, e)
     changes = diff_snap(old, snap, t.get("mute") or ())
     hist = t.setdefault("hist", {})
     real = []
@@ -2185,13 +2234,12 @@ async def _cleanup(uid):
 
 async def fetch_once(uid):
     """One quick fetch (no retries, no cache read) for the tracker."""
-    r = await http().get(INFO_API, params={"uid": uid}, headers={"Cache-Control": "no-cache"}, timeout=15)
-    r.raise_for_status()
-    js = r.json()
+    js = await api_get(uid, timeout=15, nocache=True)
     if not (isinstance(js, dict) and js.get("basic_info")):
         raise ValueError("no data")
     PLAYER_CACHE[uid] = (time.time(), js)
     trim(PLAYER_CACHE, 300)
+    trend_add(uid, js)
     return js
 
 
@@ -2233,6 +2281,11 @@ def mine(user_id):
 async def track_cb(q, kind, val):
     """Inline-button handlers for the tracker. Never rate-limited (they are quick taps)."""
     user = q.from_user.id
+    if q.message.chat.type != ChatType.PRIVATE:  # group tracking: the group is the subscriber, only admins may press
+        if not await is_group_admin(q.get_bot(), q.message.chat.id, user):
+            await q.answer("Group admins only.", show_alert=True)
+            return
+        user = q.message.chat.id
     if kind == "tl":
         await q.answer()
         text, kb = track_list_text(user)
@@ -2296,11 +2349,19 @@ def _free_color():
 
 
 async def handle_track(update, ctx, msg, cmd, arg):
+    person = update.effective_user.id
+    group = False
     if msg.chat.type != ChatType.PRIVATE:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("Open private chat", url=f"https://t.me/{ctx.bot.username}")]])
-        await rt(msg, bq("<b>PRIVATE CHAT ONLY</b>\n\nTracking works only in my private chat."), parse_mode=ParseMode.HTML, reply_markup=kb)
-        return
-    user = update.effective_user.id
+        if msg.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and feat_on("grouptrack", person):
+            if not await is_group_admin(ctx.bot, msg.chat.id, person):
+                await rt(msg, T(person, "grp_admin"), parse_mode=ParseMode.HTML)
+                return
+            group = True
+        else:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("Open private chat", url=f"https://t.me/{ctx.bot.username}")]])
+            await rt(msg, bq("<b>PRIVATE CHAT ONLY</b>\n\nTracking works only in my private chat."), parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
+    user = msg.chat.id if group else person  # in a group the GROUP is the subscriber
     a = (arg or "").split()
     word = a[0].lower() if a else ""
     if cmd == "tracklist" or (cmd == "track" and (not a or word in ("list", "ls"))):
@@ -2330,7 +2391,7 @@ async def handle_track(update, ctx, msg, cmd, arg):
     if not UID_RE.match(uid):
         await rt(msg, "Usage: <code>/track &lt;uid&gt;</code>", parse_mode=ParseMode.HTML)
         return
-    if limited(user):
+    if limited(person):
         await rt(msg, "Slow down a little.")
         return
     if user in (TRACKS.get(uid) or {}).get("subs", []):
@@ -2411,75 +2472,351 @@ DEF_CFG = {
     "strip_len": 8,                                    # coloured strip on top of every frame (0 = none)
     "week": ["", "", "", "", "", "", ""],               # per-weekday colour override ("" = daily rotation)
     "limit_premium": 5, "premium_days": 30, "newuser_alert": True,
-    "_v": 3,
+    # --- API (changeable from Telegram: /setapi /setapikey /setapimode) ---
+    "api_url": "", "api_key": "", "api_mode": "auto", "test_uid": "",
+    "api_guild_url": "", "api_match_url": "",          # FUTURE: guild-members / match-stats APIs (not used yet)
+    "pass_path": "", "ban_path": "",                   # optional: exact JSON path if auto-detect picks the wrong field
+    # --- new features: every one is OFF until the owner switches it on (/features or Panel -> Features) ---
+    "feat": {},
+    "ref_days": 1, "ref_max": 30,                      # referral: free premium days per invite, max invites rewarded
+    "group_limit": 3,                                  # players a group can track
+    "ms_levels": [70, 80], "ms_likes": [10000, 20000, 50000, 100000],
+    "online_idle": 900,                                # seconds without activity before "offline" is declared
+    "sum_hour": 21,                                    # IST hour for daily / weekly summaries
+    "stats_hour": 8, "dstats": True,                   # owner gets yesterday's numbers every morning (IST hour)
+    "lang_default": "en",
+    "store_send": True, "store_hours": 6,              # bot sends store.py to the owner when data changed (every N hours + on shutdown)
+    "_v": 4,
 }
 CFG: dict = json.loads(json.dumps(DEF_CFG))
 DATA: dict = {"users": {}, "bans": [], "blocked": {}, "hist": {}, "quiet": {}, "premium": {}, "premium_n": {}, "alerts": {}, "alert_warn": {},
-              "daily": {"d": "", "c": {}}, "stats": {"searches": 0, "api_fail": 0}, "tracks": None}
+              "daily": {"d": "", "c": {}}, "stats": {"searches": 0, "api_fail": 0}, "tracks": None,
+              "emojis": {}, "admins": [], "seen": {}, "trend": {}, "top": {}, "codes": {}, "ref": {"by": {}, "cnt": {}},
+              "lang": {}, "sumpref": {}, "acc": {}, "sumlast": {}, "dstat": {}, "dstat_sent": "", "chats": {},
+              "api_state": {}}
+
+
+# ───────── storage: ONE encrypted file (store.py) + automatic backups ─────────
+# Holds only low-value data (user ids, tracked uids, history, premium, search counts, redeem codes), so this is
+# "normal" protection: compressed + stream-cipher encrypted + HMAC-checked (stdlib only, nothing to install).
+# The key is DATA_KEY (env) or a built-in default: keep the same one and the file always opens, whatever bot.py you run.
+# Every save first copies the previous file into data/backups/ (newest 20 + one per hour + one per day).
+_BASE = os.path.dirname(os.path.abspath(__file__))
+# The data lives in store.py right next to bot.py (an encrypted blob inside a python file). Deploy = upload bot.py + store.py together.
+DATA_FILE = os.getenv("DATA_FILE", os.path.join(_BASE, "store.py"))
+LEGACY_ENC = os.path.join(DATA_DIR, "bot_data.enc")  # written by the previous version: imported once
+BACKUP_DIR = os.getenv("BACKUP_DIR", os.path.join(_BASE, "store_backups"))
+_BLOB_RE = re.compile(r'^BLOB\s*=\s*"([A-Za-z0-9+/=]+)"', re.M)
+
+
+def wrap_py(blob: bytes) -> str:
+    return ('"""store.py - ALL bot data, encrypted. Written by bot.py on every change. DO NOT EDIT.\n'
+            'Keep this file next to bot.py: when you deploy a new bot.py, upload the latest store.py with it\n'
+            '(the bot also sends you this file in Telegram regularly and with /backup)."""\n'
+            f'BLOB = "{base64.b64encode(blob).decode()}"\n')
+
+
+def blob_of(raw: bytes) -> bytes:
+    """Raw encrypted bytes out of a store.py (or an old .enc file)."""
+    if raw.startswith(_MAGIC):
+        return raw
+    m = _BLOB_RE.search(raw.decode("utf-8", "ignore"))
+    if not m:
+        raise ValueError("no BLOB in this file")
+    return base64.b64decode(m.group(1))
+
+_SECRET = os.getenv("DATA_KEY") or "ffinfo-bot|local-key|v1"
+_MAGIC = b"FFB1"
+# Remote copy (survives redeploys / wiped disks): MONGO_URI (MongoDB) and/or STORE_CHAT (a Telegram chat where the bot keeps the
+# encrypted file as ONE pinned document: a private channel where the bot is admin, or "me" = your own DM with the bot).
+STORE_CHAT = os.getenv("STORE_CHAT", "").strip()
+TG_EVERY = float(os.getenv("STORE_EVERY", "120"))  # seconds between uploads to the Telegram copy (only when data changed)
+
+
+def _ckey() -> bytes:
+    return hashlib.sha256(("ffbot|" + _SECRET).encode("utf-8")).digest()
+
+
+def _xor(a: bytes, b: bytes) -> bytes:
+    return (int.from_bytes(a, "big") ^ int.from_bytes(b, "big")).to_bytes(len(a), "big")
+
+
+def enc_raw(raw_json: bytes) -> bytes:
+    k = _ckey()
+    comp = zlib.compress(raw_json, 6)
+    nonce = os.urandom(16)
+    ct = _xor(comp, hashlib.shake_256(k + nonce).digest(len(comp)))
+    return _MAGIC + nonce + ct + hmac.new(k, _MAGIC + nonce + ct, hashlib.sha256).digest()
+
+
+def dec_bytes(blob: bytes) -> dict:
+    if not blob.startswith(_MAGIC) or len(blob) < len(_MAGIC) + 16 + 32 + 1:
+        raise ValueError("not a bot data file")
+    k = _ckey()
+    nonce, ct, tag = blob[4:20], blob[20:-32], blob[-32:]
+    if not hmac.compare_digest(tag, hmac.new(k, _MAGIC + nonce + ct, hashlib.sha256).digest()):
+        raise ValueError("wrong key or damaged file")
+    comp = _xor(ct, hashlib.shake_256(k + nonce).digest(len(ct)))
+    return json.loads(zlib.decompress(comp).decode("utf-8"))
+
+
+def _backup_files():
+    try:
+        return sorted((f for f in os.listdir(BACKUP_DIR) if f.startswith("bot_data-") and f.endswith(".enc")), reverse=True)
+    except Exception:
+        return []
 
 
 class Store:
-    """Owner settings, users, bans, history ... kept in a JSON file and, when MONGO_URI is set, in MongoDB too
-    (newest copy wins on start). Mongo failing never breaks the bot."""
+    """All owner settings, users, bans, premium, history, tracking ... in ONE encrypted file (see above).
+    When MONGO_URI is set the same encrypted blob is mirrored to MongoDB (newest copy wins on start).
+    A broken disk / Mongo never stops the bot."""
 
     def __init__(self):
         self.dirty = False
         self.col = None
+        self.source = ""
+        self.last_save = 0.0
+        self.last_error = ""
+        self.last_blob = None
+        self.unsent = False
+        self.sent_at = 0.0
+        self.tg_msg = None
+        self.tg_last = 0.0
+        self.tg_pending = False
+        self.remote_err = ""
+        self.remote_ok = 0.0
+
+    def _chat(self):
+        if STORE_CHAT.lower() == "me":
+            return OWNER_ID
+        try:
+            return int(STORE_CHAT)
+        except ValueError:
+            return STORE_CHAT
+
+    async def tg_load(self):
+        """Newest encrypted copy kept in Telegram (the pinned document of STORE_CHAT)."""
+        if not STORE_CHAT or BOT_REF is None:
+            return None
+        try:
+            chat = await BOT_REF.get_chat(self._chat())
+            pm = getattr(chat, "pinned_message", None)
+            doc = getattr(pm, "document", None)
+            if not doc:
+                return None
+            self.tg_msg = pm.message_id
+            f = await BOT_REF.get_file(doc.file_id)
+            return dec_bytes(bytes(await f.download_as_bytearray()))
+        except Exception as e:
+            self.remote_err = f"telegram load: {why(e)}"
+            log.warning("telegram data copy not loaded: %r", e)
+            return None
+
+    async def tg_push(self, blob=None):
+        blob = blob or self.last_blob
+        if not STORE_CHAT or BOT_REF is None or not blob:
+            return
+        from telegram import InputMediaDocument
+
+        chat, cap = self._chat(), f"bot data · {datetime.now(IST).strftime('%d %b %Y %H:%M')} · {len(blob) // 1024} KB · encrypted · do not delete"
+        try:
+            if not self.tg_msg:
+                raise LookupError("no message yet")
+            await BOT_REF.edit_message_media(chat_id=chat, message_id=self.tg_msg, media=InputMediaDocument(blob, filename="bot_data.enc", caption=cap))
+        except Exception:
+            try:
+                m = await BOT_REF.send_document(chat, blob, filename="bot_data.enc", caption=cap, disable_notification=True)
+                self.tg_msg = m.message_id
+                try:
+                    await BOT_REF.pin_chat_message(chat, m.message_id, disable_notification=True)
+                except Exception as e:
+                    log.warning("could not pin the data file (make the bot admin / allow pinning): %r", e)
+            except Exception as e:
+                self.remote_err = f"telegram save: {why(e)}"
+                log.warning("telegram data copy failed: %r", e)
+                self.tg_pending = True
+                return
+        self.tg_last, self.tg_pending, self.remote_err, self.remote_ok = time.time(), False, "", time.time()
+
+    def touch(self):
+        self.dirty = True
+
+    def backups(self) -> int:
+        return len(_backup_files())
+
+    @staticmethod
+    def apply(best: dict):
+        CFG.update(best.get("cfg") or {})
+        for k in DATA:
+            if k in best and best[k] is not None:
+                DATA[k] = best[k]
 
     async def load(self):
-        best = None
-        try:
-            with open(CFG_FILE, encoding="utf-8") as f:
-                best = json.load(f)
-        except Exception:
-            pass
+        best, src = None, ""
+        cands = [DATA_FILE, LEGACY_ENC] + [os.path.join(BACKUP_DIR, f) for f in _backup_files()]
+        bad_main = False
+        for p in cands:
+            if not os.path.exists(p):
+                continue
+            try:
+                with open(p, "rb") as f:
+                    best = dec_bytes(blob_of(f.read()))
+                src = p
+                break
+            except Exception as e:
+                bad_main = bad_main or p == DATA_FILE
+                log.warning("data file %s unreadable: %r", p, e)
+        if bad_main:  # keep the broken file for inspection, never overwrite it
+            try:
+                os.replace(DATA_FILE, DATA_FILE + f".broken-{int(time.time())}")
+            except Exception:
+                pass
+            self.last_error = "main data file was unreadable" + (" - restored from a backup" if best else "")
         if MONGO_URI:
             try:
                 from motor.motor_asyncio import AsyncIOMotorClient
 
                 self.col = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=8000)[MONGO_DB]["cfg"]
                 d = await asyncio.wait_for(self.col.find_one({"_id": "main"}), 12)
-                if d and d.get("data"):
+                m = None
+                if d and d.get("blob"):
+                    m = dec_bytes(base64.b64decode(d["blob"]))
+                elif d and d.get("data"):  # written by the older version (plain JSON)
                     m = json.loads(d["data"])
-                    if not best or m.get("_ts", 0) >= best.get("_ts", 0):
-                        best = m
+                if m and (not best or m.get("_ts", 0) > best.get("_ts", 0)):
+                    best, src = m, "mongodb"
             except Exception as e:
                 log.warning("MongoDB unavailable (%r) - using the local file", e)
                 self.col = None
+        tgm = await self.tg_load()  # the Telegram copy wins when it is newer (fresh deploy / wiped disk)
+        if tgm and (not best or tgm.get("_ts", 0) > best.get("_ts", 0)):
+            best, src = tgm, "telegram copy"
+        if self.col is not None:
+            self.remote_ok = time.time()
+        migrated = False
+        if best is None:  # very first start of this version: import the older files (nothing is lost)
+            old = None
+            try:
+                with open(CFG_FILE, encoding="utf-8") as f:
+                    old = json.load(f)
+            except Exception:
+                pass
+            tr = None
+            try:
+                if os.path.exists(db.DB_FILE):
+                    tr = db._load_sql()
+            except Exception as e:
+                log.warning("old sqlite import failed: %r", e)
+            if old or tr:
+                best = old or {"cfg": {}}
+                if tr and not best.get("tracks"):
+                    best["tracks"] = tr
+                src, migrated = "old files (migrated)", True
         if best:
-            CFG.update(best.get("cfg") or {})
-            for k in DATA:
-                if k in best and best[k] is not None:
-                    DATA[k] = best[k]
+            self.apply(best)
+        self.source = src or "new"
         if CFG.get("_v", 0) < 3:  # older saved settings: bring back the daily colour rotation + strip
-            CFG["week"], CFG["strip_len"], CFG["_v"] = list(DEF_CFG["week"]), 8, 3
+            CFG["week"], CFG["strip_len"] = list(DEF_CFG["week"]), 8
+        CFG["_v"] = DEF_CFG["_v"]
         if not isinstance(CFG.get("week"), list) or len(CFG["week"]) != 7:
             CFG["week"] = list(DEF_CFG["week"])
-        log.info("settings loaded (%s) | %d users", "file + MongoDB" if self.col is not None else "file", len(DATA["users"]))
+        if not isinstance(CFG.get("feat"), dict):
+            CFG["feat"] = {}
+        load_emojis()
+        log.info("data loaded from %s | %d users", self.source, len(DATA["users"]))
+        if migrated or src != DATA_FILE:
+            self.touch()
 
-    def touch(self):
-        self.dirty = True
+    def _write(self, raw: bytes):
+        blob = enc_raw(raw)
+        os.makedirs(os.path.dirname(os.path.abspath(DATA_FILE)), exist_ok=True)
+        tmp = DATA_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(wrap_py(blob))
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(DATA_FILE):
+            try:
+                os.makedirs(BACKUP_DIR, exist_ok=True)
+                bp = os.path.join(BACKUP_DIR, f"bot_data-{datetime.now(IST).strftime('%Y%m%d-%H%M%S')}.enc")  # (a copy of store.py)
+                if not os.path.exists(bp):
+                    shutil.copy2(DATA_FILE, bp)
+                self._prune()
+            except Exception as e:
+                log.warning("auto-backup failed: %r", e)
+        os.replace(tmp, DATA_FILE)
+        return blob
+
+    @staticmethod
+    def _prune():
+        files = _backup_files()  # newest first
+        keep = set(files[:20])
+        hours, days = set(), set()
+        for f in files:
+            stamp = f[9:24]
+            if stamp[:11] not in hours and len(hours) < 24:
+                hours.add(stamp[:11])
+                keep.add(f)
+            if stamp[:8] not in days and len(days) < 14:
+                days.add(stamp[:8])
+                keep.add(f)
+        for f in files:
+            if f not in keep:
+                try:
+                    os.remove(os.path.join(BACKUP_DIR, f))
+                except Exception:
+                    pass
+
+    def payload(self) -> dict:
+        return {"_ts": time.time(), "_v": DEF_CFG["_v"], "cfg": CFG, **DATA}
 
     async def save(self):
         self.dirty = False
-        txt = json.dumps({"_ts": time.time(), "cfg": CFG, **DATA}, ensure_ascii=False)
-
-        def write():
-            os.makedirs(DATA_DIR, exist_ok=True)
-            tmp = CFG_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(txt)
-            os.replace(tmp, CFG_FILE)
-
+        raw = json.dumps(self.payload(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")  # snapshot on the loop
+        blob = None
         try:
-            await asyncio.to_thread(write)
+            blob = await asyncio.to_thread(self._write, raw)
+            self.last_save, self.last_error = time.time(), ""
         except Exception as e:
-            log.warning("settings file save failed: %r", e)
+            self.last_error = repr(e)[:150]
+            self.dirty = True
+            log.warning("data file save failed: %r", e)
+        if blob is not None:
+            self.last_blob = blob
+            self.unsent = True
+            if self.col is not None:
+                try:
+                    await asyncio.wait_for(self.col.replace_one({"_id": "main"}, {"_id": "main", "blob": base64.b64encode(blob).decode(), "ts": time.time()}, upsert=True), 12)
+                    self.remote_ok, self.remote_err = time.time(), ""
+                except Exception as e:
+                    self.remote_err = f"mongodb save: {why(e)}"
+                    log.warning("MongoDB save failed: %r", e)
+            if STORE_CHAT:
+                self.tg_pending = True
+                if time.time() - self.tg_last >= TG_EVERY:
+                    await self.tg_push(blob)
+
+    async def send_to_owner(self, bot, force=False):
+        """store.py -> owner's chat: the copy you deploy with. Only when data changed since the last one."""
+        if not (force or self.unsent) or not os.path.exists(DATA_FILE):
+            return
+        with open(DATA_FILE, "rb") as f:
+            data = f.read()
+        await bot.send_document(OWNER_ID, document=data, filename="store.py", disable_notification=True,
+                                caption=f"store.py · {datetime.now(IST).strftime('%d %b %Y %H:%M')} · {len(DATA['users'])} users · latest data copy. Keep it with bot.py on your next deploy.")
+        self.unsent, self.sent_at = False, time.time()
+
+    def remote_text(self) -> str:
+        parts = ["store.py auto-sent to owner" + (f" ({int(time.time() - self.sent_at)}s ago)" if self.sent_at else "")]
         if self.col is not None:
-            try:
-                await asyncio.wait_for(self.col.replace_one({"_id": "main"}, {"_id": "main", "data": txt, "ts": time.time()}, upsert=True), 12)
-            except Exception as e:
-                log.warning("MongoDB save failed: %r", e)
+            parts.append("MongoDB")
+        if STORE_CHAT:
+            parts.append(f"Telegram chat {STORE_CHAT}")
+        if not parts:
+            return "none (local file only - set MONGO_URI or STORE_CHAT so a new deploy keeps the data)"
+        ok = f"last OK {int(time.time() - self.remote_ok)}s ago" if self.remote_ok else "not saved yet"
+        return " + ".join(parts) + f" · {ok}" + (f" · ERROR {self.remote_err}" if self.remote_err else "")
 
 
 STORE = Store()
@@ -2534,11 +2871,15 @@ async def premium_check(bot):
 async def store_loop():
     while True:
         await asyncio.sleep(5)
-        if STORE.dirty:
-            try:
+        try:
+            if STORE.dirty:
                 await STORE.save()
-            except Exception as e:
-                log.warning("store loop: %r", e)
+            elif STORE.tg_pending and time.time() - STORE.tg_last >= TG_EVERY:
+                await STORE.tg_push()
+            if STORE.unsent and BOT_REF is not None and CFG.get("store_send", True) and time.time() - STORE.sent_at >= float(CFG.get("store_hours", 6)) * 3600:
+                await STORE.send_to_owner(BOT_REF)
+        except Exception as e:
+            log.warning("store loop: %r", e)
 
 
 # ---- small helpers ----
@@ -2561,6 +2902,8 @@ def premium_until(user) -> float:
 def limit_for(user) -> int:
     if is_owner(user):
         return UNLIMITED
+    if int(user) < 0:  # a group (group tracking)
+        return int(CFG.get("group_limit", 3))
     try:
         base = int(CFG["limit_users"].get(str(user), CFG["limit_default"]))
     except Exception:
@@ -2581,6 +2924,8 @@ def uname(uid) -> str:
 
 def note_user(user, chat_type="") -> bool:
     new = str(user.id) not in DATA["users"]
+    if new:
+        dstat_add("new_users")
     r = DATA["users"].setdefault(str(user.id), {"t": time.time(), "s": 0})
     n = " ".join(x for x in (getattr(user, "first_name", "") or "", getattr(user, "last_name", "") or "") if x)
     if n:
@@ -2744,6 +3089,8 @@ def search_done(by, uid):
         _used_today(by)
         DATA["daily"]["c"][str(by)] = DATA["daily"]["c"].get(str(by), 0) + 1
     DATA["stats"]["searches"] = DATA["stats"].get("searches", 0) + 1
+    top_add(uid)
+    dstat_add("searches")
     r = DATA["users"].setdefault(str(by), {"t": time.time(), "s": 0})
     r["s"] = r.get("s", 0) + 1
     h = DATA["hist"].setdefault(str(by), [])
@@ -2869,6 +3216,17 @@ def admin_help():
             "/backup — sends you a file with everything · /restore (reply to that file)\n"
             "/ping — is the API up, storage status, uptime\n"
             "/newuseralert on|off — DM when a new user starts the bot\n\n"
+            "<b>New (v2) — owner &amp; admins</b>\n"
+            "/features — switch each new feature ON/OFF for users · /feature &lt;name|all&gt; on|off\n"
+            "/setapi &lt;url&gt; · /setapikey &lt;key&gt; · /setapimode · /apiinfo · /testapi [uid]\n"
+            "/gencode &lt;days&gt; [n] · /codes · /delcode &lt;CODE&gt; · /topuids [n]\n"
+            "/setpassfield &lt;path&gt; · /setbanfield &lt;path&gt; (only if auto-detect picks the wrong field)\n"
+            "<b>New (v2) — owner only</b>\n"
+            "/addadmin · /rmadmin · /admins · /refdays · /refmax · /grouplimit · /milestone · /dailystats · /sumhour · /onlineidle\n"
+            "/chanlist · /addchan &lt;@channel|id&gt; [bot no.] · /delchan &lt;id&gt;\n"
+            "/broadcast — text, or reply to ANY message, or just send /broadcast and then the content (photo, sticker, video ...)\n"
+            "   flags: -u users only · -c groups &amp; channels only · photo with caption /broadcast works too\n"
+            "/backup or /storesend now — get store.py (all data) · /storesend 3|off — auto-send timing\n\n"
             "<b>Info</b>\n"
             "/stats · /tracked — who tracks whom, and since when\n"
             "/user &lt;user id&gt; — one user: what they track, plan, searches\n"
@@ -2890,7 +3248,8 @@ def panel_view():
         f"├ Force join: <b>{esc(CFG['force_join']) or 'off'}</b>",
         f"├ Frame colour: <b>{esc(mode)}</b> · strip {CFG['strip_len']}",
         f"├ Users: <b>{len(DATA['users'])}</b> · premium {sum(1 for e in DATA['premium'].values() if e > time.time())} · banned {len(DATA['bans'])} · blocked UIDs {len(DATA['blocked'])}",
-        f"└ Tracking: <b>{n_tr}</b> players · {subs} watchers",
+        f"├ Tracking: <b>{n_tr}</b> players · {subs} watchers",
+        f"└ New features ON: <b>{sum(1 for k, _, _, f in FEATURES if not f and (CFG.get('feat') or {}).get(k))}</b> of {sum(1 for x in FEATURES if not x[3])} (tap Features)",
         "", "All commands: /admin",
     ]
     kb = InlineKeyboardMarkup([
@@ -2898,6 +3257,7 @@ def panel_view():
          InlineKeyboardButton(f"Tracking: {'PAUSED' if CFG['paused'] else 'ON'}", callback_data="ow:pause")],
         [InlineKeyboardButton(f"Frame: {mode}", callback_data="ow:frame"),
          InlineKeyboardButton(f"Strip: {CFG['strip_len']}", callback_data="ow:strip")],
+        [InlineKeyboardButton("Features", callback_data="ow:feat")],
         [InlineKeyboardButton("Stats", callback_data="ow:stats"), InlineKeyboardButton("Refresh", callback_data="ow:refresh")],
     ])
     return "\n".join(lines), kb
@@ -2914,13 +3274,17 @@ def stats_text():
             f"├ Tracking: <b>{len(TRACKS)}</b> players · {subs} watchers\n"
             f"├ Banned users: {len(DATA['bans'])} · blocked UIDs: {len(DATA['blocked'])}\n"
             f"├ API failures: {DATA['stats'].get('api_fail', 0)}\n"
+            f"├ Top UID: {max(DATA['top'], key=DATA['top'].get) if DATA['top'] else '—'} · codes unused {sum(1 for r in DATA['codes'].values() if not r.get('used'))} · broadcast chats {len(DATA['chats'])}\n"
             f"├ Maintenance: {'ON' if CFG['maint'] else 'OFF'} · tracking {'PAUSED' if CFG['paused'] else 'running'}\n"
             f"└ Uptime: {uptime()}")
 
 
 def apply_backup(raw: bytes):
     try:
-        d = json.loads(raw.decode("utf-8"))
+        try:
+            d = dec_bytes(blob_of(raw))
+        except Exception:
+            d = json.loads(raw.decode("utf-8"))
         if not isinstance(d, dict) or "cfg" not in d:
             return False, "That file is not a bot backup."
     except Exception:
@@ -3221,7 +3585,7 @@ async def owner_cmd(update, ctx, msg, cmd, arg):
     elif cmd == "ping":
         t0 = time.time()
         try:
-            r = await http().get(INFO_API, params={"uid": "1"}, timeout=15)
+            r = await api_raw(CFG.get("test_uid") or "1", timeout=15)
             api_s = f"reachable (HTTP {r.status_code}, {int((time.time() - t0) * 1000)} ms)"
         except Exception as e:
             api_s = f"NOT reachable ({esc(why(e))})"
@@ -3232,22 +3596,28 @@ async def owner_cmd(update, ctx, msg, cmd, arg):
         except Exception as e:
             item_s = f"NOT reachable ({esc(why(e))})"
         try:
-            dbk = str(db.backend())
+            dbk = os.path.basename(DATA_FILE) + " (encrypted)"
         except Exception:
             dbk = "unknown"
         await say("<b>HEALTH</b>\n\n"
                   f"├ Info API: {api_s}\n├ Item API: {item_s}\n"
                   f"├ Tracking storage: {esc(dbk)}\n"
-                  f"├ Settings backup: {'MongoDB + file' if STORE.col is not None else 'file only'}\n"
+                  f"├ Data: {esc(os.path.basename(DATA_FILE))} · {STORE.backups()} auto-backups\n├ Remote copy: {esc(STORE.remote_text())}\n"
                   f"├ Images (Pillow): {'on' if PIL_OK else 'off'}\n"
                   f"├ Live tracking: {'PAUSED' if CFG['paused'] else 'running'} · {len(TRACKS)} players\n"
                   f"└ Uptime: {uptime()}")
     elif cmd == "backup":
         await STORE.save()
         try:
-            data = json.dumps({"_ts": time.time(), "cfg": CFG, **DATA}, ensure_ascii=False, indent=1).encode("utf-8")
-            await bot.send_document(msg.chat.id, document=data, filename=f"ffbot-backup-{today()}.json",
-                                    caption="Backup of settings, users, bans, premium and tracking. To restore, reply to this file with /restore")
+            if arg.lower() == "json":
+                data = json.dumps({"_ts": time.time(), "cfg": CFG, **DATA}, ensure_ascii=False, indent=1).encode("utf-8")
+                await bot.send_document(msg.chat.id, document=data, filename=f"ffbot-backup-{today()}.json",
+                                        caption="Plain JSON backup. To restore, reply to this file with /restore")
+            else:
+                with open(DATA_FILE, "rb") as f:
+                    data = f.read()
+                await bot.send_document(msg.chat.id, document=data, filename="store.py",
+                                        caption="store.py = all bot data (encrypted). Put it next to bot.py when you deploy. Restore: reply to it with /restore. Plain JSON: /backup json")
         except Exception as e:
             await say(f"Backup failed: {esc(why(e))}")
     elif cmd == "restore":
@@ -3306,21 +3676,47 @@ async def owner_cmd(update, ctx, msg, cmd, arg):
         else:
             await say("Usage: <code>/forcestop &lt;uid&gt;</code> (see /tracked)")
     elif cmd == "broadcast":
-        src = getattr(msg, "reply_to_message", None)
-        if not arg and not src:
-            await say("Usage: <code>/broadcast your text</code> or reply to a message with /broadcast.")
-            return
-        n = sum(1 for r in DATA["users"].values() if r.get("dm"))
-        task = asyncio.create_task(do_broadcast(bot, msg.chat.id, arg, src if not arg else None))
-        _TASKS.add(task)
-        task.add_done_callback(_TASKS.discard)
-        await say(f"<b>BROADCAST STARTED</b>\n\nSending to {n} users. I'll tell you when it's done.")
+        await broadcast_cmd(ctx, msg, arg)
 
 
 async def owner_cb(q, val):
     user = q.from_user.id
     if not is_owner(user):
         await q.answer("Owner only.", show_alert=True)
+        return
+    if val == "feat" or val.startswith(("ft:", "fa:")):
+        if val.startswith("ft:") and val[3:] in FEAT and not FEAT[val[3:]][2]:
+            feat_set(val[3:], not (CFG.get("feat") or {}).get(val[3:]))
+        elif val.startswith("fa:"):
+            for k, _, _, fut in FEATURES:
+                if not fut:
+                    feat_set(k, val[3:] == "1")
+        STORE.touch()
+        await q.answer("Saved" if val != "feat" else "")
+        bg_task(refresh_commands(q.get_bot()))
+        text, kb = features_view()
+        try:
+            await q.message.edit_text(bq(text), parse_mode=ParseMode.HTML, reply_markup=kb)
+        except Exception as e:
+            log.info("features edit skipped: %r", e)
+        return
+    if val.startswith("bc:"):
+        kind, pend = val[3:], dict(PENDING_BC)
+        PENDING_BC.clear()
+        if kind not in ("all", "users", "chats") or not pend.get("msg"):
+            await q.answer("Cancelled")
+            try:
+                await q.message.edit_text(bq("<b>BROADCAST CANCELLED</b>"), parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        u, c = bc_counts(kind)
+        bg_task(do_broadcast2(q.get_bot(), q.message.chat.id, kind, src=pend["msg"]))
+        await q.answer("Sending")
+        try:
+            await q.message.edit_text(bq(f"<b>BROADCAST STARTED</b>\n\nSending to {u} users + {c} groups/channels. I'll tell you when it's done."), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
         return
     if val == "maint":
         CFG["maint"] = not CFG["maint"]
@@ -3343,6 +3739,1922 @@ async def owner_cb(q, val):
         await q.message.edit_text(bq(text), parse_mode=ParseMode.HTML, reply_markup=kb)
     except Exception as e:
         log.info("panel edit skipped: %r", e)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+#  NEW FEATURES (v2)  —  everything below is added ON TOP of the old bot. Old code is untouched.
+#  Every new user-facing feature sits behind a switch: OFF until the owner enables it
+#  (/features  or  /panel → Features). The owner / admins can always use them (to test).
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+import calendar  # noqa: E402
+from telegram import MessageEntity  # noqa: E402
+
+BOT_REF = None          # the running Bot (set in post_init) - lets api_get() warn the owner from anywhere
+ATTEMPTS: dict = {}     # redeem brute-force guard
+INL: dict = {}          # inline-query debounce
+PENDING_BC: dict = {}   # owner chose /broadcast and the next message he sends is the content
+
+
+def bg_task(coro):
+    t = asyncio.create_task(coro)
+    _TASKS.add(t)
+    t.add_done_callback(_TASKS.discard)
+    return t
+
+
+def n_int(v, d=0) -> int:
+    try:
+        return int(v)
+    except Exception:
+        return d
+
+
+# ───────────────────────── 1. API config (changeable from Telegram) ─────────────────────────
+class ApiConfigError(Exception):
+    pass
+
+
+class ApiDown(Exception):
+    pass
+
+
+def api_url() -> str:
+    return (CFG.get("api_url") or INFO_API or "").strip()
+
+
+def api_key() -> str:
+    return (CFG.get("api_key") or os.getenv("INFO_API_KEY", "")).strip()
+
+
+def mask(k: str) -> str:
+    return "not set" if not k else (k[:3] + "…" + k[-3:] if len(k) > 9 else "***")
+
+
+def api_build(uid, nocache=False):
+    url = api_url()
+    if not url.startswith("http"):
+        raise ApiConfigError("API URL is not set")
+    params, headers = {}, ({"Cache-Control": "no-cache"} if nocache else {})
+    if "{uid}" in url:
+        url = url.replace("{uid}", str(uid))
+    else:
+        params["uid"] = str(uid)
+    key, mode = api_key(), (CFG.get("api_mode") or "auto").strip()
+    if key:
+        ml = mode.lower()
+        if ml == "auto":  # unknown API style: send the key every common way
+            headers["X-API-Key"], headers["Authorization"] = key, f"Bearer {key}"
+            params["key"], params["api_key"] = key, key
+        elif ml == "bearer":
+            headers["Authorization"] = f"Bearer {key}"
+        elif ml.startswith("header:") and mode[7:].strip():
+            headers[mode[7:].strip()] = key
+        elif ml.startswith("query:") and mode[6:].strip():
+            params[mode[6:].strip()] = key
+    return url, params, headers
+
+
+async def api_raw(uid, timeout=20, nocache=False):
+    url, params, headers = api_build(uid, nocache)
+    return await http().get(url, params=params, headers=headers, timeout=timeout)
+
+
+def dstat_add(key, n=1):
+    d = DATA["dstat"].setdefault(today(), {})
+    d[key] = d.get(key, 0) + n
+    for old in sorted(DATA["dstat"])[:-14]:
+        DATA["dstat"].pop(old, None)
+    STORE.touch()
+
+
+def api_failed(e):
+    st = DATA["api_state"]
+    DATA["stats"]["api_fail"] = DATA["stats"].get("api_fail", 0) + 1
+    dstat_add("api_fail")
+    st["fail_at"], st["last_err"], st["fails"] = time.time(), why(e), st.get("fails", 0) + 1
+    if BOT_REF is not None:
+        st["alerted"] = True
+        bg_task(owner_alert(BOT_REF, f"<b>API down hai</b>\nReason: {esc(why(e))}\nURL: {esc(api_url())}\nKey: {esc(mask(api_key()))}\n\nCheck: /testapi · change: /setapi /setapikey",
+                            key="apidown", secs=300))
+
+
+def api_ok():
+    st = DATA["api_state"]
+    st["ok_at"], st["fails"] = time.time(), 0
+    if st.pop("alerted", False) and BOT_REF is not None:
+        bg_task(owner_alert(BOT_REF, "<b>API wapas aa gayi</b>\nLookups are working again.", key="apiback", secs=60))
+
+
+async def api_get(uid, timeout=20, nocache=False):
+    """One lookup. Raises on failure (never crashes the bot); real API trouble is counted + the owner is told."""
+    try:
+        r = await api_raw(uid, timeout, nocache)
+        r.raise_for_status()
+        try:
+            js = r.json()
+        except Exception:
+            raise ApiDown("API did not return JSON")
+    except ApiConfigError as e:
+        if BOT_REF is not None:
+            bg_task(owner_alert(BOT_REF, "<b>API URL not set</b>\nUse <code>/setapi &lt;url&gt;</code>", key="apicfg", secs=600))
+        raise e
+    except Exception as e:
+        wrong_uid = isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500 and e.response.status_code not in (401, 403, 429)
+        if not wrong_uid:
+            api_failed(e)
+        raise
+    api_ok()
+    return js
+
+
+# ───────────────────────── 2. feature switches ─────────────────────────
+# key, title, commands shown in the menu, future(not built yet)
+FEATURES = [
+    ("compare", "Compare players", [("compare", "Compare two players")], False),
+    ("ban", "Ban status", [("ban", "Ban status of a UID")], False),
+    ("guild", "Guild card", [("guild", "Full guild card")], False),
+    ("passes", "Booyah Pass list", [("passes", "All owned Booyah Passes")], False),
+    ("rankcard", "Rank card image", [("rankcard", "Rank card image")], False),
+    ("lastseen", "Last seen + account age", [("lastseen", "Last login & account age")], False),
+    ("infodiff", "/info: what changed since last time", [], False),
+    ("inline", "Inline mode (@bot uid)", [], False),
+    ("trend", "Trend chart", [("trend", "Likes & level chart")], False),
+    ("summary", "Daily / weekly summary", [("summary", "Daily or weekly tracking summary")], False),
+    ("online", "Online / offline alert", [], False),
+    ("milestone", "Milestone alert", [], False),
+    ("rankup", "Rank-up alert", [], False),
+    ("grouptrack", "Group tracking (group admins)", [], False),
+    ("referral", "Referral (free premium days)", [("refer", "Invite friends, get premium")], False),
+    ("redeem", "Redeem codes", [("redeem", "Redeem a premium code")], False),
+    ("lang", "Language toggle", [("lang", "Hindi/Hinglish or English")], False),
+    ("guildmembers", "Guild member list / guild search (needs another API)", [], True),
+    ("matchstats", "Recent match stats / K/D (needs another API)", [], True),
+]
+FEAT = {k: (n, c, fut) for k, n, c, fut in FEATURES}
+FEAT_OF = {"compare": "compare", "ban": "ban", "bancheck": "ban", "guild": "guild", "passes": "passes", "rankcard": "rankcard",
+           "lastseen": "lastseen", "trend": "trend", "lang": "lang", "refer": "referral", "redeem": "redeem", "summary": "summary"}
+
+
+def is_admin(uid) -> bool:
+    return uid is not None and (is_owner(uid) or int(uid) in [int(x) for x in DATA.get("admins", [])])
+
+
+def feat_on(name, user=None) -> bool:
+    if user is not None and is_admin(user):
+        return not FEAT.get(name, ("", [], True))[2]
+    if FEAT.get(name, ("", [], True))[2]:
+        return False
+    return bool((CFG.get("feat") or {}).get(name))
+
+
+def user_commands():
+    out = list(COMMANDS)
+    for k, _, cmds, fut in FEATURES:
+        if not fut and (CFG.get("feat") or {}).get(k):
+            out += cmds
+    return out
+
+
+NEW_OWNER_COMMANDS = [
+    ("features", "Switch new features on/off"), ("setapi", "Set API URL"), ("setapikey", "Set API key"), ("apiinfo", "API settings"),
+    ("testapi", "Test the API"), ("gencode", "Make redeem codes"), ("topuids", "Most searched UIDs"), ("chanlist", "Broadcast channels"),
+]
+
+
+async def refresh_commands(bot):
+    try:
+        from telegram import BotCommandScopeChat
+
+        await bot.set_my_commands([BotCommand(c, d) for c, d in user_commands()])
+        await bot.set_my_commands([BotCommand(c, d) for c, d in user_commands() + OWNER_COMMANDS + NEW_OWNER_COMMANDS], scope=BotCommandScopeChat(OWNER_ID))
+    except Exception as e:
+        log.warning("set_my_commands failed: %r", e)
+
+
+def features_view():
+    lines = ["<b>FEATURES</b>", "A new feature is hidden from users until you switch it ON here.", "(You and your admins can always use them.)", ""]
+    btns = []
+    for k, n, _, fut in FEATURES:
+        if fut:
+            lines.append(f"🚧 {esc(n)} — coming later")
+            continue
+        on = bool((CFG.get("feat") or {}).get(k))
+        lines.append(f"{'✅' if on else '⬜'} <b>{esc(k)}</b> — {esc(n)}")
+        btns.append(InlineKeyboardButton(f"{'✅' if on else '⬜'} {k}", callback_data=f"ow:ft:{k}"))
+    rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    rows.append([InlineKeyboardButton("All ON", callback_data="ow:fa:1"), InlineKeyboardButton("All OFF", callback_data="ow:fa:0")])
+    rows.append([InlineKeyboardButton("« Panel", callback_data="ow:refresh")])
+    lines += ["", "<code>/feature compare on</code> · <code>/feature all off</code>"]
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+# ───────────────────────── 3. language (Hinglish / English) ─────────────────────────
+TXT = {
+    "cmp_t": ("PLAYER COMPARE", "PLAYER COMPARE"),
+    "cmp_usage": ("Usage: <code>/compare &lt;uid1&gt; &lt;uid2&gt;</code>", "Use karo: <code>/compare &lt;uid1&gt; &lt;uid2&gt;</code>"),
+    "cmp_quota": ("<b>DAILY LIMIT</b>\n\nCompare uses 2 searches and you don't have 2 left today.", "<b>DAILY LIMIT</b>\n\nCompare me 2 searches lagte hain, aaj itne bache nahi."),
+    "level": ("Level", "Level"), "rank": ("Rank", "Rank"), "likes": ("Likes", "Likes"), "guild": ("Guild", "Guild"),
+    "pass": ("Booyah Pass", "Booyah Pass"), "age": ("Account Age", "Account Umar"), "login": ("Last Login", "Last Login"),
+    "wins": ("wins", "jeet gaya"), "tie": ("tie", "barabar"), "score": ("SCORE", "SCORE"),
+    "winner": ("OVERALL WINNER", "OVERALL WINNER"), "draw": ("IT'S A DRAW", "MUKABLA BARABAR"),
+    "noguild": ("No guild", "Guild nahi"), "passes_n": ("{n} passes", "{n} passes"), "prem": ("Premium", "Premium"), "norm": ("Normal", "Normal"),
+    "ban_banned": ("Banned", "Banned"), "ban_ok": ("Not Banned", "Not Banned"), "ban_unk": ("Unknown", "Unknown"),
+    "ban_line": ("{name} · {uid}: <b>{st}</b>", "{name} · {uid}: <b>{st}</b>"),
+    "ban_usage": ("Usage: <code>/ban &lt;uid&gt;</code>", "Use karo: <code>/ban &lt;uid&gt;</code>"),
+    "g_t": ("GUILD CARD", "GUILD CARD"), "g_name": ("Guild Name", "Guild Naam"), "g_leader": ("Leader", "Leader"),
+    "g_members": ("Members", "Members"), "g_level": ("Level", "Level"), "g_cap": ("Capacity", "Capacity"), "g_id": ("Guild ID", "Guild ID"),
+    "g_none": ("This player is not in a guild.", "Ye player kisi guild me nahi hai."),
+    "p_t": ("BOOYAH PASSES", "BOOYAH PASSES"), "p_total": ("Total owned", "Total owned"),
+    "p_none": ("No Booyah Pass list came from the API for this player.", "API se is player ki Booyah Pass list nahi aayi."),
+    "p_prem": ("Premium pass: <b>active</b>", "Premium pass: <b>active hai</b>"),
+    "ls_t": ("LAST SEEN", "LAST SEEN"), "ls_login": ("Last login", "Last login"), "ls_created": ("Account created", "Account bana"),
+    "ls_age": ("Account age", "Account kitna purana"), "ls_unknown": ("unknown", "pata nahi"),
+    "d_t": ("WHAT CHANGED SINCE LAST TIME", "PICHHLI BAAR SE KYA BADLA"), "d_last": ("You last checked this player", "Aapne ise last baar dekha"),
+    "d_first": ("First time you check this player. Next time I'll show what changed.", "Is player ko aap pehli baar dekh rahe ho. Agli baar batunga kya badla."),
+    "d_none": ("Nothing changed.", "Koi badlav nahi."), "d_guild": ("Guild", "Guild"), "d_name": ("Name", "Naam"),
+    "u_uid": ("Usage: <code>/{c} &lt;uid&gt;</code>", "Use karo: <code>/{c} &lt;uid&gt;</code>"),
+    "t_t": ("PLAYER TREND", "PLAYER TREND"), "t_few": ("Only a few data points yet. Track this player with /track to get a richer chart.", "Abhi data kam hai. Behtar chart ke liye /track lagao."),
+    "lang_pick": ("<b>LANGUAGE</b>\n\nChoose how the bot talks to you.", "<b>LANGUAGE</b>\n\nBot kis bhasha me baat kare, chuno."),
+    "lang_set_hi": ("Language set to <b>Hinglish</b>.", "Language <b>Hinglish</b> set ho gayi."),
+    "lang_set_en": ("Language set to <b>English</b>.", "Language <b>English</b> set ho gayi."),
+    "ref_t": ("INVITE & EARN", "INVITE KARO, KAMAO"),
+    "ref_body": ("Share your link. For every new user who starts the bot with it you get <b>{days}</b> free premium day(s).\n\n├ Your link: {link}\n├ Invited: <b>{n}</b>\n└ Premium days earned: <b>{d}</b>",
+                 "Apna link bhejo. Har naye user ke bot start karne par aapko <b>{days}</b> din free premium milta hai.\n\n├ Aapka link: {link}\n├ Invite kiye: <b>{n}</b>\n└ Premium din mile: <b>{d}</b>"),
+    "ref_got": ("<b>REFERRAL BONUS</b>\n\nA friend joined with your link. You got <b>{d}</b> premium day(s). Premium until <b>{until}</b>.",
+                "<b>REFERRAL BONUS</b>\n\nAapke link se ek dost juda. Aapko <b>{d}</b> din premium mila. Premium <b>{until}</b> tak."),
+    "rd_usage": ("Usage: <code>/redeem &lt;CODE&gt;</code>", "Use karo: <code>/redeem &lt;CODE&gt;</code>"),
+    "rd_bad": ("<b>INVALID CODE</b>\n\nThat code doesn't exist or is already used.", "<b>INVALID CODE</b>\n\nYe code galat hai ya pehle hi use ho chuka hai."),
+    "rd_wait": ("Too many wrong tries. Please wait a few minutes.", "Bahut galat try ho gaye. Kuch minute ruko."),
+    "rd_ok": ("<b>PREMIUM ACTIVATED</b>\n\n+<b>{d}</b> day(s). Premium until <b>{until}</b>.\nTrack limit: <b>{lim}</b> players.",
+              "<b>PREMIUM ACTIVE</b>\n\n+<b>{d}</b> din. Premium <b>{until}</b> tak.\nTrack limit: <b>{lim}</b> players."),
+    "sum_usage": ("<b>SUMMARY MODE</b>\n\nOne summary instead of a ping on every change.\n<code>/summary daily</code> · <code>/summary weekly</code> · <code>/summary off</code>\n\nNow: <b>{now}</b>",
+                  "<b>SUMMARY MODE</b>\n\nHar change par ping ki jagah ek summary.\n<code>/summary daily</code> · <code>/summary weekly</code> · <code>/summary off</code>\n\nAbhi: <b>{now}</b>"),
+    "sum_set": ("<b>SUMMARY {m}</b>\n\nYou'll get one summary around {h}:00 (IST). Special alerts (login, milestone, rank-up) still come instantly.",
+                "<b>SUMMARY {m}</b>\n\nAapko roz lagbhag {h}:00 (IST) par ek summary milegi. Special alerts (login, milestone, rank-up) turant aate rahenge."),
+    "sum_off": ("<b>SUMMARY OFF</b>\n\nInstant alerts are back.", "<b>SUMMARY OFF</b>\n\nAb har change par turant alert aayega."),
+    "sum_day": ("TODAY'S SUMMARY", "AAJ KA SUMMARY"), "sum_week": ("WEEKLY SUMMARY", "HAFTE KA SUMMARY"),
+    "sum_today": ("Today", "Aaj"), "sum_wk": ("This week", "Is hafte"),
+    "s_lvl": ("{n} Level Up", "{n} Level Up"), "s_likes": ("{n} Likes", "{n} Likes"), "s_rank": ("{n} Rank change", "{n} Rank change"),
+    "s_login": ("{n} login(s)", "{n} baar login"), "s_play": ("played ~{t}", "~{t} khela"),
+    "on_t": ("PLAYER ONLINE", "PLAYER ONLINE"), "on_body": ("just logged in", "abhi login hua"),
+    "on_prev": ("Previous login", "Pichhla login"),
+    "off_t": ("PLAYER OFFLINE", "PLAYER OFFLINE"), "off_body": ("seems to be offline now", "ab offline lag raha hai"),
+    "off_play": ("Played about", "Kitni der khela"), "off_note": ("Estimated from in-game activity.", "In-game activity se andaza."),
+    "ms_t": ("MILESTONE", "MILESTONE"), "ms_lvl": ("reached Level {n}", "Level {n} par pahunch gaya"),
+    "ms_likes": ("crossed {n} Likes", "{n} Likes cross kar gaya"),
+    "ru_t": ("RANK UP", "RANK UP"), "rd_t": ("RANK DOWN", "RANK DOWN"), "rc_t": ("RANK CHANGE", "RANK CHANGE"),
+    "grp_admin": ("<b>ADMINS ONLY</b>\n\nOnly group admins can manage tracking here.", "<b>SIRF ADMIN</b>\n\nIs group me tracking sirf group admin laga sakte hain."),
+    "lim_t": ("Slow down a little.", "Thoda ruko."),
+    "inl_hint": ("Type a Free Fire UID", "Free Fire UID likho"), "inl_hint_d": ("Example: @bot 1234567890", "Example: @bot 1234567890"),
+    "inl_limit": ("Daily search limit reached", "Aaj ki search limit khatam"),
+    "inl_nf": ("Player not found / API down", "Player nahi mila / API down"),
+    "ago_now": ("just now", "abhi abhi"),
+}
+UNITS = {
+    "en": {"min": "minute", "hour": "hour", "day": "day", "month": "month", "year": "year", "s": "s", "ago": "{x} ago", "and": " "},
+    "hi": {"min": "minute", "hour": "ghante", "day": "din", "month": "mahine", "year": "saal", "s": "", "ago": "{x} pehle", "and": " "},
+}
+
+
+def lang_of(user) -> str:
+    try:
+        v = (DATA.get("lang") or {}).get(str(user)) or CFG.get("lang_default") or "en"
+    except Exception:
+        v = "en"
+    return "hi" if v == "hi" else "en"
+
+
+def T(user, key, **kw) -> str:
+    en, hi = TXT[key]
+    s = hi if lang_of(user) == "hi" else en
+    return s.format(**kw) if kw else s
+
+
+def plural(n, word, lg) -> str:
+    if lg == "hi":
+        return f"{n} {word}" if word not in ("minute",) else f"{n} minute"
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def dur_txt(secs, lg="en") -> str:
+    """12 min / 3 hours 5 min  (length of something)"""
+    secs = max(0, int(secs))
+    u = UNITS[lg]
+    if secs < 60:
+        return "<1 min" if lg == "en" else "1 minute se kam"
+    if secs < 3600:
+        return plural(secs // 60, u["min"], lg)
+    h, m = secs // 3600, (secs % 3600) // 60
+    return plural(h, u["hour"], lg) + (f" {m} min" if m else "")
+
+
+def ago_l(epoch, lg="en") -> str:
+    """'5 ghante pehle' / '3 days ago'"""
+    try:
+        epoch = int(epoch)
+    except Exception:
+        return "—"
+    if epoch <= 0:
+        return "—"
+    s = int(time.time()) - epoch
+    u = UNITS[lg]
+    if s < 60:
+        return TXT["ago_now"][1 if lg == "hi" else 0]
+    if s < 3600:
+        x = plural(s // 60, u["min"], lg)
+    elif s < 86400:
+        x = plural(s // 3600, u["hour"], lg)
+    elif s < 86400 * 30:
+        x = plural(s // 86400, u["day"], lg)
+    else:
+        y, m, _ = age_parts(epoch)
+        x = (plural(y, u["year"], lg) + " " if y else "") + (plural(m, u["month"], lg) if m or not y else "")
+        x = x.strip() or plural(s // 86400, u["day"], lg)
+    return u["ago"].format(x=x)
+
+
+def age_parts(created, now=None):
+    """(years, months, days) between the account creation date and today, calendar-exact (IST)."""
+    a = datetime.fromtimestamp(int(created), IST).date()
+    b = (datetime.fromtimestamp(now, IST) if now else datetime.now(IST)).date()
+    y, m, d = b.year - a.year, b.month - a.month, b.day - a.day
+    if d < 0:
+        m -= 1
+        pm, py = (b.month - 1 or 12), (b.year if b.month > 1 else b.year - 1)
+        d += calendar.monthrange(py, pm)[1]
+    if m < 0:
+        y -= 1
+        m += 12
+    return max(y, 0), m, d
+
+
+def age_txt(created, lg="en") -> str:
+    try:
+        if int(created) <= 0:
+            return "—"
+        y, m, d = age_parts(created)
+        total = (datetime.now(IST).date() - datetime.fromtimestamp(int(created), IST).date()).days
+    except Exception:
+        return "—"
+    u = UNITS[lg]
+    bits = []
+    if y:
+        bits.append(plural(y, u["year"], lg))
+    if m:
+        bits.append(plural(m, u["month"], lg))
+    if d or not bits:
+        bits.append(plural(d, u["day"], lg))
+    return " ".join(bits) + f" ({indian(total)} {u['day']}{'' if lg == 'hi' or total == 1 else 's'})"
+
+
+# ───────────────────────── 4. player helpers: summary, passes, ban ─────────────────────────
+def rank_name(code) -> str:
+    n = br_rank(code)
+    if n:
+        return n
+    return "—" if code in (None, "", 0, "0") else str(code)
+
+
+def psum(js) -> dict:
+    b, cl = js.get("basic_info") or {}, js.get("clan_basic_info") or {}
+    items, _ = find_passes(js)
+    return {
+        "uid": str(b.get("account_id") or ""), "name": clean(b.get("nickname")) or "Player",
+        "level": n_int(b.get("level")), "exp": n_int(b.get("exp")), "likes": n_int(b.get("liked")),
+        "br": n_int(b.get("rank")), "brp": n_int(b.get("ranking_points")),
+        "cs": n_int(b.get("cs_rank")), "csp": n_int(b.get("cs_ranking_points")),
+        "guild": clean(cl.get("clan_name")), "gid": cl.get("clan_id"), "glevel": n_int(cl.get("clan_level")),
+        "gm": n_int(cl.get("current_members")), "gmax": n_int(cl.get("max_members")),
+        "created": n_int(b.get("create_at")), "last": n_int(b.get("last_login_at")),
+        "passes": len(items), "has_list": bool(items), "elite": bool(b.get("has_elite_pass")),
+    }
+
+
+def dig(js, path):
+    cur = js
+    for k in str(path).split("."):
+        if isinstance(cur, dict):
+            cur = cur.get(k)
+        elif isinstance(cur, list) and k.isdigit() and int(k) < len(cur):
+            cur = cur[int(k)]
+        else:
+            return None
+    return cur
+
+
+def _as_list(v):
+    if isinstance(v, list):
+        return v
+    if isinstance(v, dict):
+        return [({"id": k, **x} if isinstance(x, dict) else {"id": k, "value": x}) for k, x in v.items()]
+    return []
+
+
+def find_passes(js):
+    """(list of owned Booyah Passes, json path). The API's field name is unknown, so look for a list under any key that
+    contains 'pass'. Owner can pin the exact path with /setpassfield <path>."""
+    p = CFG.get("pass_path")
+    if p:
+        return _as_list(dig(js, p)), p
+    best = ([], "")
+
+    def walk(o, path, inside):
+        nonlocal best
+        if isinstance(o, dict):
+            for k, v in o.items():
+                kl = str(k).lower()
+                kp = f"{path}.{k}" if path else str(k)
+                here = inside or ("pass" in kl and not any(x in kl for x in ("prefer", "show", "has_", "is_", "hide")))
+                if here and isinstance(v, (list, dict)) and v:
+                    lst = _as_list(v)
+                    if len(lst) > len(best[0]) and all(not isinstance(x, (list,)) for x in lst):
+                        best = (lst, kp)
+                elif isinstance(v, (dict, list)):
+                    walk(v, kp, here)
+        elif isinstance(o, list):
+            for i, v in enumerate(o[:50]):
+                if isinstance(v, (dict, list)):
+                    walk(v, f"{path}.{i}", inside)
+
+    try:
+        walk(js, "", False)
+    except Exception:
+        pass
+    return best
+
+
+def _pass_row(js):
+    if not feat_on("passes"):
+        return []
+    items, _ = find_passes(js)
+    return [R("Booyah Passes Owned", len(items))] if items else []
+
+
+def pass_label(it) -> str:
+    if isinstance(it, dict):
+        def first(*ks):
+            for k in ks:
+                if it.get(k) not in (None, "", 0):
+                    return it[k]
+            return None
+
+        name = first("name", "pass_name", "title", "season_name", "elite_pass_name")
+        pid = first("id", "pass_id", "elite_pass_id", "season_id", "season", "value")
+        lvl = first("level", "pass_level", "lv", "tier")
+        main = clean(str(name)) if name else (str(pid) if pid is not None else json.dumps(it, ensure_ascii=False)[:60])
+        out = cp(main)
+        if name and pid is not None:
+            out += f" · ID {cp(pid)}"
+        if lvl is not None:
+            out += f" · Lv {cp(lvl)}"
+        return out
+    return cp(it)
+
+
+def find_ban(js):
+    """-> True (banned) / False (not banned) / None (API gives no ban info)."""
+    p = CFG.get("ban_path")
+    vals = []
+    if p:
+        v = dig(js, p)
+        vals = [] if v is None else [v]
+    else:
+        def walk(o, depth=0):
+            if depth > 4:
+                return
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    kl = str(k).lower()
+                    if "ban" in kl and "banner" not in kl and "urban" not in kl and "show" not in kl and not isinstance(v, (list,)):
+                        if isinstance(v, dict):
+                            walk(v, depth + 1)
+                        else:
+                            vals.append(v)
+                    elif isinstance(v, dict):
+                        walk(v, depth + 1)
+        walk(js)
+    for v in vals:
+        if isinstance(v, bool):
+            if v:
+                return True
+            continue
+        if isinstance(v, (int, float)):
+            if v:
+                return True
+            continue
+        sv = str(v).strip().lower()
+        if sv in ("", "0", "false", "no", "none", "null", "normal", "not_banned", "notbanned", "not banned", "unbanned", "clean", "ok", "active"):
+            continue
+        return True
+    return False if vals else None
+
+
+# ───────────────────────── 5. history: last-seen snapshots, trend points, top searched ─────────────────────────
+def seen_snap(js) -> dict:
+    s = psum(js)
+    return {"t": int(time.time()), "lvl": s["level"], "exp": s["exp"], "likes": s["likes"], "br": s["br"], "brp": s["brp"],
+            "cs": s["cs"], "csp": s["csp"], "guild": s["guild"], "name": s["name"]}
+
+
+def seen_get(user, uid):
+    return ((DATA["seen"].get(str(user)) or {}).get(str(uid)))
+
+
+def seen_put(user, uid, js):
+    if user is None:
+        return
+    d = DATA["seen"].setdefault(str(user), {})
+    d[str(uid)] = seen_snap(js)
+    if len(d) > 25:
+        for k in sorted(d, key=lambda x: d[x].get("t", 0))[: len(d) - 25]:
+            d.pop(k, None)
+    STORE.touch()
+
+
+def trend_add(uid, js):
+    """Level/likes points for /trend. A new point only when level or likes moved (or every 6 h so flat lines have dots)."""
+    try:
+        b = js.get("basic_info") or {}
+        lvl, likes = n_int(b.get("level")), n_int(b.get("liked"))
+        if not lvl and not likes:
+            return
+        now = int(time.time())
+        arr = DATA["trend"].setdefault(str(uid), [])
+        pt = [now, lvl, likes, n_int(b.get("ranking_points")), n_int(b.get("exp"))]
+        if arr and arr[-1][1] == lvl and arr[-1][2] == likes:
+            if now - arr[-1][0] < 6 * 3600:
+                arr[-1][3:] = pt[3:]  # same level/likes: just keep the newest points/exp
+                return
+        elif arr and now - arr[-1][0] < 60:
+            arr[-1] = pt
+            STORE.touch()
+            return
+        arr.append(pt)
+        del arr[:-120]
+        if len(DATA["trend"]) > 500:
+            for k in sorted(DATA["trend"], key=lambda x: DATA["trend"][x][-1][0] if DATA["trend"][x] else 0)[:50]:
+                DATA["trend"].pop(k, None)
+        STORE.touch()
+    except Exception as e:
+        log.info("trend point skipped: %r", e)
+
+
+def top_add(uid):
+    top = DATA["top"]
+    top[str(uid)] = top.get(str(uid), 0) + 1
+    if len(top) > 3000:
+        for k in sorted(top, key=top.get)[:300]:
+            top.pop(k, None)
+
+
+# ───────────────────────── 6. small shared pieces ─────────────────────────
+def quota_left(by) -> int:
+    if by is None or is_owner(by):
+        return UNLIMITED
+    lim = search_limit_for(by)
+    return UNLIMITED if lim <= 0 else max(lim - _used_today(by), 0)
+
+
+async def search_ok_n(msg, by, uids) -> bool:
+    for u in uids:
+        if uid_blocked(u):
+            await rt(msg, "<b>UID BLOCKED</b>\n\nThis UID can't be searched or tracked.", parse_mode=ParseMode.HTML)
+            return False
+    if quota_left(by) < len(uids):
+        if quota_left(by) <= 0:
+            return await search_ok(msg, by, uids[0])
+        await rt(msg, T(by, "cmp_quota"), parse_mode=ParseMode.HTML)
+        return False
+    return True
+
+
+async def lookup(msg, by, uid, force=False):
+    """limit check -> fetch -> count. Returns the player json or None (the user was already answered)."""
+    if not await search_ok(msg, by, uid):
+        return None
+    await action(msg, ChatAction.TYPING)
+    try:
+        js = await fetch_player(uid, force)
+        search_done(by, uid)
+    except Exception as e:
+        log.warning("lookup failed %s: %r", uid, e)
+        await rt(msg, fail_text(e))
+        return None
+    return js
+
+
+def head_of(user, title, s) -> str:
+    return f"<b>{fx(T(user, title))}</b>\n<b>{esc(s['name'])}</b> · {cp(s['uid'])}"
+
+
+def tree(rows) -> str:
+    return "\n".join(("└ " if i == len(rows) - 1 else "├ ") + r for i, r in enumerate(rows))
+
+
+def delta_txt(a, b) -> str:
+    d = b - a
+    return f"{'+' if d > 0 else '−'}{indian(abs(d))}"
+
+
+# ───────────────────────── 7. /compare ─────────────────────────
+def _w(a, b):
+    """0 tie · 1 first wins · 2 second wins"""
+    return 0 if a == b else (1 if a > b else 2)
+
+
+def compare_parts(user, A, B):
+    lg = lang_of(user)
+    cats = []  # (emoji, label key, textA, textB, winner)
+
+    def rk(s):
+        return f"{rank_name(s['br'])} · {indian(s['brp'])} pts\nCS {rank_name(s['cs'])} · {indian(s['csp'])} pts"
+
+    br, cs = _w((A["br"], A["brp"]), (B["br"], B["brp"])), _w((A["cs"], A["csp"]), (B["cs"], B["csp"]))
+    aw, bw = [br, cs].count(1), [br, cs].count(2)
+    rank_w = 1 if aw > bw else 2 if bw > aw else (br or cs)
+    cats.append(("📈", "level", indian(A["level"]), indian(B["level"]), _w(A["level"], B["level"])))
+    cats.append(("🏆", "rank", rk(A), rk(B), rank_w))
+    cats.append(("❤️", "likes", indian(A["likes"]), indian(B["likes"]), _w(A["likes"], B["likes"])))
+
+    def gd(s):
+        return f"{s['guild']} · Lv {s['glevel']} · {s['gm']}/{s['gmax']}" if s["guild"] else T(user, "noguild")
+
+    gk = lambda s: (s["glevel"], s["gm"]) if s["guild"] else (-1, -1)  # noqa: E731
+    cats.append(("🛡", "guild", gd(A), gd(B), _w(gk(A), gk(B))))
+    if A["has_list"] and B["has_list"]:
+        pa, pb, pw = T(user, "passes_n", n=A["passes"]), T(user, "passes_n", n=B["passes"]), _w(A["passes"], B["passes"])
+    else:
+        pa, pb = T(user, "prem") if A["elite"] else T(user, "norm"), T(user, "prem") if B["elite"] else T(user, "norm")
+        pw = _w(A["elite"], B["elite"])
+    cats.append(("🎫", "pass", pa, pb, pw))
+    oa, ob = A["created"] or 10 ** 12, B["created"] or 10 ** 12
+    cats.append(("⏳", "age", age_txt(A["created"], lg), age_txt(B["created"], lg), _w(ob, oa)))  # older account wins
+    cats.append(("🟢", "login", ago_l(A["last"], lg), ago_l(B["last"], lg), _w(A["last"], B["last"])))  # more recent wins
+
+    sa = sum(1 for c in cats if c[4] == 1)
+    sb = sum(1 for c in cats if c[4] == 2)
+    blocks = [f"<b>⚔️ {fx(T(user, 'cmp_t'))}</b>\n🅰 <b>{esc(A['name'])}</b> · {cp(A['uid'])}\n🅱 <b>{esc(B['name'])}</b> · {cp(B['uid'])}"]
+    for emo, key, ta, tb, w in cats:
+        la, lb = [cp(x) for x in ta.split("\n")], [cp(x) for x in tb.split("\n")]
+        line_a = "🅰 " + la[0] + (" ✅" if w == 1 else "") + "".join("\n    " + x for x in la[1:])
+        line_b = "🅱 " + lb[0] + (" ✅" if w == 2 else "") + "".join("\n    " + x for x in lb[1:])
+        tag = f" — {T(user, 'tie')}" if w == 0 else f" — {'🅰' if w == 1 else '🅱'} {T(user, 'wins')}"
+        blocks.append(f"{emo} <b>{esc(T(user, key))}</b>{tag}\n├ {line_a}\n└ {line_b}")
+    if sa == sb:
+        end = f"🤝 <b>{T(user, 'draw')}</b>"
+    else:
+        win = A if sa > sb else B
+        end = f"👑 <b>{T(user, 'winner')}</b>\n{'🅰' if sa > sb else '🅱'} <b>{esc(win['name'])}</b>"
+    blocks.append(f"🏁 <b>{T(user, 'score')}</b>\n🅰 <b>{sa}</b>  —  <b>{sb}</b> 🅱\n\n{end}")
+    return pack(blocks)
+
+
+async def cmd_compare(update, ctx, msg, user, arg):
+    uids = re.findall(r"\d{5,13}", arg or "")
+    if len(uids) != 2 or uids[0] == uids[1]:
+        await rt(msg, T(user, "cmp_usage"), parse_mode=ParseMode.HTML)
+        return
+    if not await search_ok_n(msg, user, uids):
+        return
+    await action(msg, ChatAction.TYPING)
+    res = await asyncio.gather(fetch_player(uids[0]), fetch_player(uids[1]), return_exceptions=True)
+    bad = next((r for r in res if isinstance(r, Exception)), None)
+    if bad is not None:
+        log.warning("compare failed: %r", bad)
+        await rt(msg, fail_text(bad))
+        return
+    for u in uids:
+        search_done(user, u)
+    await send_parts(msg, compare_parts(user, psum(res[0]), psum(res[1])))
+
+
+# ───────────────────────── 8. /ban /guild /passes /lastseen ─────────────────────────
+async def cmd_ban(msg, user, uid):
+    js = await lookup(msg, user, uid)
+    if js is None:
+        return
+    s = psum(js)
+    v = find_ban(js)
+    st = T(user, "ban_unk") if v is None else (T(user, "ban_banned") if v else T(user, "ban_ok"))
+    emo = "❔" if v is None else ("🚫" if v else "✅")
+    await rt(msg, emo + " " + T(user, "ban_line", name=esc(s["name"]), uid=cp(s["uid"] or uid), st=st), parse_mode=ParseMode.HTML)
+
+
+async def cmd_guild(msg, user, uid):
+    js = await lookup(msg, user, uid)
+    if js is None:
+        return
+    s, cl, cap = psum(js), js.get("clan_basic_info") or {}, js.get("captain_basic_info") or {}
+    if not s["guild"] and not cl.get("clan_id"):
+        await rt(msg, f"<b>🛡 {fx(T(user, 'g_t'))}</b>\n<b>{esc(s['name'])}</b> · {cp(s['uid'])}\n\n{T(user, 'g_none')}", parse_mode=ParseMode.HTML)
+        return
+    lead = clean(cap.get("nickname"))
+    rows = [
+        f"{T(user, 'g_name')}: {cp(s['guild'] or '—')}",
+        f"{T(user, 'g_leader')}: {cp(lead or '—')}" + (f" · {cp(cl.get('captain_id'))}" if cl.get("captain_id") else ""),
+        f"{T(user, 'g_members')}: {cp(s['gm'])}",
+        f"{T(user, 'g_level')}: {cp(s['glevel'])}",
+        f"{T(user, 'g_cap')}: {cp(s['gmax'])}",
+        f"{T(user, 'g_id')}: {cp(cl.get('clan_id'))}",
+    ]
+    bar = ""
+    if s["gmax"]:
+        fill = max(0, min(10, round(10 * s["gm"] / s["gmax"])))
+        bar = f"\n{'🟩' * fill}{'⬜' * (10 - fill)}  {s['gm']}/{s['gmax']}"
+    await rt(msg, f"<b>🛡 {fx(T(user, 'g_t'))}</b>\nPlayer: <b>{esc(s['name'])}</b> · {cp(s['uid'])}\n\n{tree(rows)}{bar}", parse_mode=ParseMode.HTML)
+
+
+async def cmd_passes(msg, user, uid):
+    js = await lookup(msg, user, uid)
+    if js is None:
+        return
+    s = psum(js)
+    items, path = find_passes(js)
+    head = f"<b>🎫 {fx(T(user, 'p_t'))}</b>\n<b>{esc(s['name'])}</b> · {cp(s['uid'])}"
+    if not items:
+        extra = "\n" + T(user, "p_prem") if s["elite"] else ""
+        hint = ""
+        if is_admin(user):  # owner help: which keys look like pass data?
+            keys = sorted({p for p in flatten_keys(js) if "pass" in p.lower()})[:12]
+            hint = "\n\n<i>Admin hint:</i> keys with 'pass': " + (", ".join(cp(k) for k in keys) or "none") + "\n<code>/setpassfield &lt;path&gt;</code> to pin the list."
+        await rt(msg, f"{head}\n\n{T(user, 'p_none')}{extra}{hint}", parse_mode=ParseMode.HTML)
+        return
+    lines = [f"{i}. {pass_label(it)}" for i, it in enumerate(items, 1)]
+    top = f"{head}\n{T(user, 'p_total')}: <b>{len(items)}</b>" + (f"\n{T(user, 'p_prem')}" if s["elite"] else "")
+    parts = pack([top, "\n".join(lines)])
+    await send_parts(msg, parts)
+
+
+def flatten_keys(js, pre=""):
+    out = []
+    if isinstance(js, dict):
+        for k, v in js.items():
+            p = f"{pre}.{k}" if pre else str(k)
+            out.append(p)
+            out += flatten_keys(v, p) if isinstance(v, (dict,)) else []
+    return out
+
+
+async def cmd_lastseen(msg, user, uid):
+    js = await lookup(msg, user, uid)
+    if js is None:
+        return
+    s, lg = psum(js), lang_of(user)
+    last, cr = s["last"], s["created"]
+    rows = [
+        f"{T(user, 'ls_login')}: <b>{esc(ago_l(last, lg))}</b>" + (f"\n│   {cp(ts(last))}" if last else f" ({T(user, 'ls_unknown')})"),
+        f"{T(user, 'ls_created')}: {cp(ts(cr)) if cr else T(user, 'ls_unknown')}",
+        f"{T(user, 'ls_age')}: <b>{esc(age_txt(cr, lg))}</b>",
+    ]
+    await rt(msg, f"<b>🕒 {fx(T(user, 'ls_t'))}</b>\n<b>{esc(s['name'])}</b> · {cp(s['uid'])}\n\n{tree(rows)}", parse_mode=ParseMode.HTML)
+
+
+# ───────────────────────── 9. /info upgrade: what changed since last time ─────────────────────────
+def info_diff_text(user, uid, js):
+    """HTML block, or None when there is nothing to say. Compares with the snapshot saved on this user's previous look."""
+    lg = lang_of(user)
+    old = seen_get(user, uid)
+    new = seen_snap(js)
+    head = f"<b>🔄 {fx(T(user, 'd_t'))}</b>\n<b>{esc(new['name'])}</b> · {cp(uid)}"
+    if not old:
+        return f"{head}\n\n{T(user, 'd_first')}"
+    rows = []
+    if new["lvl"] != old.get("lvl", new["lvl"]):
+        rows.append(f"{T(user, 'level')}: <b>{delta_txt(old['lvl'], new['lvl'])}</b> ({old['lvl']} → {new['lvl']})")
+    if new["likes"] != old.get("likes", new["likes"]):
+        rows.append(f"{T(user, 'likes')}: <b>{delta_txt(old['likes'], new['likes'])}</b> ({indian(old['likes'])} → {indian(new['likes'])})")
+    for key, pts, lab in (("br", "brp", "BR"), ("cs", "csp", "CS")):
+        if new[key] != old.get(key, new[key]):
+            rows.append(f"{lab} {T(user, 'rank')}: <b>{esc(rank_name(old[key]))} → {esc(rank_name(new[key]))}</b>")
+        elif new[pts] != old.get(pts, new[pts]):
+            rows.append(f"{lab} {T(user, 'rank')}: <b>{delta_txt(old[pts], new[pts])}</b> pts")
+    if new["exp"] != old.get("exp", new["exp"]):
+        rows.append(f"EXP: <b>{delta_txt(old['exp'], new['exp'])}</b>")
+    if new["guild"] != old.get("guild", new["guild"]):
+        rows.append(f"{T(user, 'd_guild')}: <b>{esc(old.get('guild') or '—')} → {esc(new['guild'] or '—')}</b>")
+    if new["name"] != old.get("name", new["name"]):
+        rows.append(f"{T(user, 'd_name')}: <b>{esc(old.get('name') or '—')} → {esc(new['name'])}</b>")
+    when = f"{T(user, 'd_last')}: <b>{esc(ago_l(old.get('t', 0), lg))}</b>"
+    return f"{head}\n{when}\n\n" + (tree(rows) if rows else T(user, "d_none"))
+
+
+async def info_extras(msg, by, uid, js):
+    """Runs right after a successful /info lookup: shows the diff first (when switched on) and saves this look."""
+    if by is None:
+        return
+    try:
+        if feat_on("infodiff", by):
+            txt = info_diff_text(by, uid, js)
+            if txt:
+                await rt(msg, txt, parse_mode=ParseMode.HTML)
+        seen_put(by, uid, js)
+    except Exception as e:
+        log.warning("info diff failed: %r", e)
+
+
+# ───────────────────────── 10. images: /rankcard and /trend ─────────────────────────
+def render_rankcard(js):
+    s = psum(js)
+    W, H = 1000, 560
+    img = _bg(W, H)
+    t = _title_layer("RANK CARD", 72)
+    img.paste(t, (40, 24), t)
+    _watermark(img, W - 36, 26, 64)
+    d = ImageDraw.Draw(img)
+    name, f = _fit(safe_name(s["name"]), W - 90, 50, 24)
+    _dt(d, (50, 200), name, f, (255, 255, 255, 255), stroke=2, stroke_fill=(40, 0, 0, 255))
+    _dt(d, (50, 238), f"UID {s['uid']}", _fonts(26), (255, 150, 150, 255))
+    # big rank panel
+    panel = Image.new("RGBA", (W - 100, 150), (0, 0, 0, 0))
+    ImageDraw.Draw(panel).rounded_rectangle((0, 0, W - 101, 149), 20, fill=(10, 2, 6, 205), outline=(255, 205, 40, 255), width=3)
+    img.paste(panel, (50, 268), panel)
+    rn = rank_name(s["br"]) if s["br"] else "UNRANKED"
+    txt, f = _fit(rn.upper(), W - 340, 64, 30)
+    _dt(d, (80, 345), txt, f, (255, 220, 120, 255), stroke=2, stroke_fill=(60, 20, 0, 255))
+    _dt(d, (80, 395), "BR RANK", _fonts(22), (255, 150, 150, 255))
+    pts = indian(s["brp"])
+    _dt(d, (W - 80 - _tw(pts, _fonts(60)), 345), pts, _fonts(60), (255, 255, 255, 255), stroke=2, stroke_fill=(40, 0, 0, 255))
+    _dt(d, (W - 80 - _tw("POINTS", _fonts(22)), 395), "POINTS", _fonts(22), (255, 150, 150, 255))
+    x = 50
+    for lab, val in (("MAX RANK", rank_name((js.get("basic_info") or {}).get("max_rank")) or "—"), ("LEVEL", s["level"]),
+                     ("CS RANK", rank_name(s["cs"]) if s["cs"] else "—"), ("CS PTS", indian(s["csp"]))):
+        x = _chip(img, x, 450, lab, val, h=62)
+    return _jpeg(img)
+
+
+def _line_panel(img, box, title, pts, color):
+    """pts: [(epoch, value)] -> a small line chart inside box."""
+    x0, y0, x1, y1 = box
+    d = ImageDraw.Draw(img)
+    pan = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+    ImageDraw.Draw(pan).rounded_rectangle((0, 0, x1 - x0 - 1, y1 - y0 - 1), 18, fill=(10, 2, 6, 205), outline=color + (255,), width=3)
+    img.paste(pan, (x0, y0), pan)
+    _dt(d, (x0 + 24, y0 + 40), title, _fonts(28), color + (255,))
+    if not pts:
+        return
+    px0, py0, px1, py1 = x0 + 90, y0 + 70, x1 - 40, y1 - 50
+    vals = [v for _, v in pts]
+    lo, hi = min(vals), max(vals)
+    if lo == hi:
+        lo, hi = lo - 1, hi + 1
+    t0, t1 = pts[0][0], pts[-1][0]
+    span = max(t1 - t0, 1)
+
+    def X(t):
+        return px0 + (px1 - px0) * ((t - t0) / span if len(pts) > 1 else 0.5)
+
+    def Y(v):
+        return py1 - (py1 - py0) * (v - lo) / (hi - lo)
+
+    for i in range(4):  # grid + y labels
+        gy = py0 + (py1 - py0) * i / 3
+        d.line((px0, gy, px1, gy), fill=(90, 30, 30, 255), width=1)
+        lab = indian(round(hi - (hi - lo) * i / 3))
+        _dt(d, (x0 + 14, gy + 7), lab, _fonts(16), (200, 140, 140, 255))
+    xy = [(X(t), Y(v)) for t, v in pts]
+    if len(xy) > 1:
+        d.line(xy, fill=color + (255,), width=4, joint="curve")
+    for (px, py) in xy[-40:]:
+        d.ellipse((px - 5, py - 5, px + 5, py + 5), fill=(255, 255, 255, 255), outline=color + (255,), width=2)
+    last = indian(vals[-1])
+    _dt(d, (x1 - 40 - _tw(last, _fonts(30)), y0 + 40), last, _fonts(30), (255, 255, 255, 255))
+    fmt = lambda t: datetime.fromtimestamp(t, IST).strftime("%d %b")  # noqa: E731
+    _dt(d, (px0, y1 - 16), fmt(t0), _fonts(16), (200, 140, 140, 255))
+    _dt(d, (px1 - _tw(fmt(t1), _fonts(16)), y1 - 16), fmt(t1), _fonts(16), (200, 140, 140, 255))
+
+
+def render_trend(uid, name, arr):
+    W, H = 1000, 860
+    img = _bg(W, H)
+    t = _title_layer("PLAYER TREND", 64)
+    img.paste(t, (40, 22), t)
+    _watermark(img, W - 36, 24, 60)
+    d = ImageDraw.Draw(img)
+    nm, f = _fit(safe_name(name), W - 90, 40, 22)
+    _dt(d, (50, 170), nm, f, (255, 255, 255, 255), stroke=2, stroke_fill=(40, 0, 0, 255))
+    _dt(d, (50, 204), f"UID {uid}", _fonts(24), (255, 150, 150, 255))
+    _line_panel(img, (50, 230, W - 50, 530), "LIKES", [(p[0], p[2]) for p in arr], (255, 90, 120))
+    _line_panel(img, (50, 550, W - 50, 830), "LEVEL", [(p[0], p[1]) for p in arr], (90, 200, 255))
+    return _jpeg(img)
+
+
+async def cmd_rankcard(msg, user, uid):
+    js = await lookup(msg, user, uid)
+    if js is None:
+        return
+    s = psum(js)
+    cap = (f"<b>{esc(s['name'])}</b> · {cp(s['uid'])}\n"
+           f"{T(user, 'rank')}: {cp(rank_name(s['br']))} · {cp(indian(s['brp']))} pts · {T(user, 'level')} {cp(s['level'])}")
+    if PIL_OK:
+        try:
+            card = await asyncio.to_thread(render_rankcard, js)
+            if await send_photo(msg, card, cap):
+                return
+        except Exception as e:
+            log.warning("rankcard failed: %r", e)
+    await rt(msg, cap, parse_mode=ParseMode.HTML)
+
+
+async def cmd_trend(msg, user, uid):
+    js = await lookup(msg, user, uid)
+    if js is None:
+        return
+    s = psum(js)
+    arr = DATA["trend"].get(str(uid)) or []
+    cap = f"<b>{fx(T(user, 't_t'))}</b>\n<b>{esc(s['name'])}</b> · {cp(s['uid'])}\n{len(arr)} point(s)" + (f"\n<i>{T(user, 't_few')}</i>" if len(arr) < 3 else "")
+    if PIL_OK:
+        try:
+            card = await asyncio.to_thread(render_trend, s["uid"] or uid, s["name"], arr)
+            if await send_photo(msg, card, cap):
+                return
+        except Exception as e:
+            log.warning("trend chart failed: %r", e)
+    rows = [f"{esc(datetime.fromtimestamp(p[0], IST).strftime('%d %b'))}: Lv {cp(p[1])} · ❤️ {cp(indian(p[2]))}" for p in arr[-12:]]
+    await rt(msg, cap + "\n\n" + (tree(rows) if rows else "—"), parse_mode=ParseMode.HTML)
+
+
+# ───────────────────────── 11. inline mode: @bot <uid> ─────────────────────────
+async def inline_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.inline_query
+    if not q:
+        return
+    user = q.from_user.id
+
+    async def out(results, **kw):
+        try:
+            await q.answer(results, cache_time=kw.pop("cache_time", 15), is_personal=True, **kw)
+        except Exception as e:
+            log.info("inline answer skipped: %r", e)
+
+    def art(i, title, desc, text):
+        return InlineQueryResultArticle(id=str(i)[:60], title=title[:100], description=desc[:200],
+                                        input_message_content=InputTextMessageContent(text, parse_mode=ParseMode.HTML))
+
+    try:
+        if not feat_on("inline", user) or (user in DATA["bans"] and not is_owner(user)) or (CFG["maint"] and not is_owner(user)):
+            await out([])
+            return
+        note_user(q.from_user, "")
+        m = re.match(r"^\s*(?:info\s+|uid\s+)?(\d{5,13})\s*$", q.query or "", re.I)
+        if not m:
+            await out([art("hint", T(user, "inl_hint"), T(user, "inl_hint_d"), esc(T(user, "inl_hint")))], cache_time=5)
+            return
+        uid = m.group(1)
+        INL[user] = q.id
+        await asyncio.sleep(0.7)  # typing: only the last query is answered
+        if INL.get(user) != q.id:
+            return
+        if uid_blocked(uid):
+            await out([])
+            return
+        if quota_left(user) <= 0:
+            await out([art("lim", T(user, "inl_limit"), "", esc(T(user, "inl_limit")))], cache_time=5)
+            return
+        try:
+            js = await fetch_player(uid)
+        except Exception as e:
+            log.info("inline fetch failed %s: %r", uid, e)
+            await out([art("nf", T(user, "inl_nf"), uid, esc(T(user, "inl_nf")))], cache_time=3)
+            return
+        if once(("inl", user, uid), 300):
+            search_done(user, uid)
+        s = psum(js)
+        card = (f"<b>🔥 {esc(s['name'])}</b>\nUID {cp(s['uid'] or uid)}\n\n"
+                f"├ 📈 {T(user, 'level')}: {cp(s['level'])}\n"
+                f"├ 🏆 {T(user, 'rank')}: {cp(rank_name(s['br']))} · {cp(indian(s['brp']))} pts\n"
+                f"└ ❤️ {T(user, 'likes')}: {cp(indian(s['likes']))}")
+        await out([art(uid, f"{s['name']} · Lv {s['level']}", f"{rank_name(s['br'])} · ❤️ {indian(s['likes'])}", bq(card))])
+    except Exception as e:
+        log.warning("inline handler error: %r", e)
+        await out([])
+
+
+# ───────────────────────── 12. tracking upgrades ─────────────────────────
+ACT_KEYS = ("basic_info.exp", "basic_info.level", "basic_info.ranking_points", "basic_info.cs_ranking_points",
+            "basic_info.hippo_ranking_points")
+
+
+def sum_mode(chat_id) -> str:
+    m = (DATA.get("sumpref") or {}).get(str(chat_id), "")
+    return m if m in ("daily", "weekly") and (CFG.get("feat") or {}).get("summary") else ""
+
+
+async def send_special(app, uid, t, cat, make_text, now):
+    """Special alert (online / milestone / rank-up) to every watcher: respects the watcher's alert switches,
+    quiet hours, alert limit and language."""
+    for chat_id in list(t["subs"]):
+        if cat in _offset(t, chat_id) or in_quiet(chat_id):
+            continue
+        ok, warn = alert_allow(chat_id)
+        if not ok:
+            continue
+        try:
+            await send_to(app, uid, chat_id, [bq(make_text(lang_of(chat_id)))], with_add(track_kb(uid)))
+        except Exception as e:
+            log.warning("special alert failed: %r", e)
+
+
+def _acc(chat_id, uid, t):
+    a = DATA["acc"].setdefault(str(chat_id), {"from": time.time(), "p": {}})
+    return a["p"].setdefault(uid, {"name": clean(t.get("name")) or uid, "lvl": 0, "likes": 0, "exp": 0, "ranks": [], "logins": 0, "play": 0})
+
+
+def acc_changes(t, uid, old, snap):
+    """Remember what happened for the chats that asked for a daily / weekly summary."""
+    chats = [c for c in t["subs"] if sum_mode(c)]
+    if not chats:
+        return
+    dl = n_int(snap.get("basic_info.level")) - n_int(old.get("basic_info.level"))
+    dk = n_int(snap.get("basic_info.liked")) - n_int(old.get("basic_info.liked"))
+    de = n_int(snap.get("basic_info.exp")) - n_int(old.get("basic_info.exp"))
+    ranks = []
+    for key, lab in (("basic_info.rank", "BR"), ("basic_info.cs_rank", "CS")):
+        o, n = old.get(key), snap.get(key)
+        if o is not None and n is not None and o != n:
+            ranks.append(f"{lab} {rank_name(o)} → {rank_name(n)}")
+    lg_o, lg_n = n_int(old.get("basic_info.last_login_at")), n_int(snap.get("basic_info.last_login_at"))
+    for c in chats:
+        p = _acc(c, uid, t)
+        p["name"] = clean(t.get("name")) or uid
+        p["lvl"] += max(dl, 0)
+        p["likes"] += max(dk, 0)
+        p["exp"] += max(de, 0)
+        p["ranks"] = (p["ranks"] + ranks)[-6:]
+        if lg_n and lg_o and lg_n > lg_o:
+            p["logins"] += 1
+    if dl > 0 or dk > 0 or ranks:
+        STORE.touch()
+
+
+async def special_alerts(app, uid, t, old, snap, now):
+    """Online / offline, milestone and rank-up alerts. Called on every poll of a tracked player; each part has its own switch."""
+    name = clean(t.get("name")) or uid
+    uid_h = cp(uid)
+
+    # ---- online / offline (the API has no 'online' flag: login time changes = just logged in; no in-game
+    # activity for a while after that = offline, and the play time is estimated from the activity)
+    lk = "basic_info.last_login_at"
+    o, n = n_int(old.get(lk)), n_int(snap.get(lk))
+    sess = t.get("sess") or {}
+    if n and o and n > o:
+        t["sess"] = {"open": True, "det": now, "act": now, "login": n}
+        if feat_on("online"):
+            await send_special(app, uid, t, "online", lambda lg: (
+                f"<b>🟢 {fx(TXT['on_t'][lg == 'hi'])}</b>\n<b>{esc(name)}</b> · {uid_h}\n\n{esc(TXT['on_body'][lg == 'hi'])}\n"
+                f"{esc(TXT['on_prev'][lg == 'hi'])}: {esc(ago_l(o, lg))}"), now)
+    elif sess.get("open"):
+        if any(snap.get(k) != old.get(k) for k in ACT_KEYS):
+            sess["act"] = now
+        if now - sess.get("act", now) >= float(CFG.get("online_idle", 900)):
+            sess["open"] = False
+            dur = max(0, sess.get("act", now) - sess.get("det", now))
+            for c in t["subs"]:
+                if sum_mode(c):
+                    _acc(c, uid, t)["play"] += dur
+            if feat_on("online"):
+                await send_special(app, uid, t, "online", lambda lg: (
+                    f"<b>⚫ {fx(TXT['off_t'][lg == 'hi'])}</b>\n<b>{esc(name)}</b> · {uid_h}\n\n{esc(TXT['off_body'][lg == 'hi'])}\n"
+                    f"{esc(TXT['off_play'][lg == 'hi'])}: <b>{esc(dur_txt(dur, lg))}</b>\n<i>{esc(TXT['off_note'][lg == 'hi'])}</i>"), now)
+
+    # ---- milestones
+    if feat_on("milestone"):
+        done = set(t.get("ms") or [])
+        hits = []
+        lo, ln = n_int(old.get("basic_info.level")), n_int(snap.get("basic_info.level"))
+        for m in CFG.get("ms_levels") or []:
+            if lo < int(m) <= ln and f"L{m}" not in done:
+                hits.append((f"L{m}", "ms_lvl", int(m), "🏅"))
+        ko, kn = n_int(old.get("basic_info.liked")), n_int(snap.get("basic_info.liked"))
+        for m in CFG.get("ms_likes") or []:
+            if ko < int(m) <= kn and f"K{m}" not in done:
+                hits.append((f"K{m}", "ms_likes", int(m), "❤️"))
+        for key, tk, val, emo in hits:
+            done.add(key)
+            t["ms"] = sorted(done)
+            await send_special(app, uid, t, "mile", lambda lg, tk=tk, val=val, emo=emo: (
+                f"<b>{emo} {fx(TXT['ms_t'][lg == 'hi'])}</b>\n<b>{esc(name)}</b> · {uid_h}\n\n"
+                f"{esc(TXT[tk][lg == 'hi'].format(n=indian(val)))}"), now)
+
+    # ---- rank up / down
+    if feat_on("rankup"):
+        for key, lab in (("basic_info.rank", "BR"), ("basic_info.cs_rank", "CS")):
+            ro, rn = old.get(key), snap.get(key)
+            if ro is None or rn is None or ro == rn:
+                continue
+            up = n_int(rn) > n_int(ro)
+            known = n_int(rn) > 0 and n_int(ro) > 0
+            tk = ("ru_t" if up else "rd_t") if known else "rc_t"
+            emo = "🏆" if up and known else "📉" if known else "🔁"
+            await send_special(app, uid, t, "rankup", lambda lg, tk=tk, emo=emo, lab=lab, ro=ro, rn=rn: (
+                f"<b>{emo} {fx(TXT[tk][lg == 'hi'])}</b> · {lab}\n<b>{esc(name)}</b> · {uid_h}\n\n"
+                f"<b>{esc(rank_name(ro))} → {esc(rank_name(rn))}</b>"), now)
+
+    acc_changes(t, uid, old, snap)
+
+
+def summary_text(lang, chat_id, mode):
+    a = DATA["acc"].get(str(chat_id)) or {}
+    people = a.get("p") or {}
+    if not people:
+        return None
+    hi = lang == "hi"
+    tot_l = sum(p["lvl"] for p in people.values())
+    tot_k = sum(p["likes"] for p in people.values())
+    tot_r = sum(len(p["ranks"]) for p in people.values())
+    tot_g = sum(p["logins"] for p in people.values())
+    if not (tot_l or tot_k or tot_r or tot_g):
+        return None
+    bits = []
+    if tot_l:
+        bits.append(TXT["s_lvl"][hi].format(n=tot_l))
+    if tot_k:
+        bits.append(TXT["s_likes"][hi].format(n=indian(tot_k)))
+    if tot_r:
+        bits.append(TXT["s_rank"][hi].format(n=tot_r))
+    if tot_g:
+        bits.append(TXT["s_login"][hi].format(n=tot_g))
+    title = TXT["sum_day" if mode == "daily" else "sum_week"][hi]
+    when = TXT["sum_today" if mode == "daily" else "sum_wk"][hi]
+    blocks = [f"<b>📊 {fx(title)}</b>\n<b>{esc(when)}: {esc(', '.join(bits))}</b>"]
+    for uid, p in people.items():
+        rows = []
+        if p["lvl"]:
+            rows.append(f"{esc(TXT['level'][hi])} <b>+{p['lvl']}</b>")
+        if p["likes"]:
+            rows.append(f"{esc(TXT['likes'][hi])} <b>+{indian(p['likes'])}</b>")
+        for r in p["ranks"]:
+            rows.append(f"{esc(r)}")
+        if p["logins"]:
+            rows.append(esc(TXT["s_login"][hi].format(n=p["logins"])) + (f" ({esc(TXT['s_play'][hi].format(t=dur_txt(p['play'], lang)))})" if p["play"] else ""))
+        if rows:
+            blocks.append(f"<b>{esc(p['name'])}</b> · {cp(uid)}\n" + tree(rows))
+    return pack(blocks)
+
+
+async def summary_loop(app):
+    """Sends the daily (every day) / weekly (Sundays) summaries once the configured IST hour has passed."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            now = datetime.now(IST)
+            if now.hour < int(CFG.get("sum_hour", 21)):
+                continue
+            for chat, mode in list((DATA.get("sumpref") or {}).items()):
+                if mode not in ("daily", "weekly") or not (CFG.get("feat") or {}).get("summary"):
+                    continue
+                if mode == "weekly" and now.weekday() != 6:
+                    continue
+                key = now.strftime("%Y-%m-%d") if mode == "daily" else now.strftime("%G-W%V")
+                if DATA["sumlast"].get(chat) == key:
+                    continue
+                DATA["sumlast"][chat] = key
+                parts = summary_text(lang_of(chat), chat, mode)
+                DATA["acc"].pop(chat, None)
+                STORE.touch()
+                if parts:
+                    for p in parts:
+                        try:
+                            await app.bot.send_message(int(chat), bq(p), parse_mode=ParseMode.HTML)
+                        except Forbidden:
+                            DATA["sumpref"].pop(chat, None)
+                            break
+                        except Exception as e:
+                            log.warning("summary send failed: %r", e)
+                            break
+                await asyncio.sleep(0.2)
+        except Exception as e:
+            log.warning("summary loop: %r", e)
+
+
+async def dstats_loop(app):
+    """Every morning the owner gets yesterday's numbers: users, searches, API failures."""
+    while True:
+        await asyncio.sleep(120)
+        try:
+            now = datetime.now(IST)
+            if not CFG.get("dstats") or now.hour < int(CFG.get("stats_hour", 8)) or DATA.get("dstat_sent") == today():
+                continue
+            DATA["dstat_sent"] = today()
+            STORE.touch()
+            y = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+            d = DATA["dstat"].get(y) or {}
+            subs = sum(len(t["subs"]) for t in TRACKS.values())
+            text = (f"<b>📈 DAILY STATS</b> · {esc(y)}\n\n"
+                    f"├ New users: <b>{d.get('new_users', 0)}</b> · total users <b>{len(DATA['users'])}</b>\n"
+                    f"├ Searches: <b>{d.get('searches', 0)}</b> · all time {DATA['stats'].get('searches', 0)}\n"
+                    f"├ API failures: <b>{d.get('api_fail', 0)}</b>\n"
+                    f"├ Tracking: <b>{len(TRACKS)}</b> players · {subs} watchers\n"
+                    f"└ Premium users: <b>{sum(1 for e in DATA['premium'].values() if e > time.time())}</b>")
+            await app.bot.send_message(OWNER_ID, bq(text), parse_mode=ParseMode.HTML)
+        except Exception as e:
+            log.warning("daily stats: %r", e)
+
+
+# ───────────────────────── 13. premium helpers, referral, redeem ─────────────────────────
+def grant_premium(user, days) -> float:
+    start = max(premium_until(user), time.time())
+    DATA["premium"][str(user)] = start + days * 86400
+    DATA["premium_n"].pop(str(user), None)
+    STORE.touch()
+    return DATA["premium"][str(user)]
+
+
+def until_txt(epoch) -> str:
+    return datetime.fromtimestamp(epoch, IST).strftime("%d %b %Y")
+
+
+async def referral_hook(bot, user, was_new, payload):
+    """/start ref_<id> by a brand-new user: the inviter gets free premium days."""
+    try:
+        if not (was_new and payload.startswith("ref_") and feat_on("referral")):
+            return
+        ref = int(payload[4:])
+        r = DATA["ref"]
+        r.setdefault("by", {})
+        r.setdefault("cnt", {})
+        if ref == user.id or str(ref) not in DATA["users"] or str(user.id) in r["by"] or ref in DATA["bans"]:
+            return
+        if r["cnt"].get(str(ref), 0) >= int(CFG.get("ref_max", 30)):
+            return
+        days = int(CFG.get("ref_days", 1))
+        if days <= 0:
+            return
+        r["by"][str(user.id)] = ref
+        r["cnt"][str(ref)] = r["cnt"].get(str(ref), 0) + 1
+        until = grant_premium(ref, days)
+        await bot.send_message(ref, bq(T(ref, "ref_got", d=days, until=until_txt(until))), parse_mode=ParseMode.HTML)
+    except Exception as e:
+        log.info("referral skipped: %r", e)
+
+
+def gen_code() -> str:
+    alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    while True:
+        c = "FF-" + "".join(random.SystemRandom().choice(alpha) for _ in range(4)) + "-" + "".join(random.SystemRandom().choice(alpha) for _ in range(4))
+        if c not in DATA["codes"]:
+            return c
+
+
+async def cmd_redeem(msg, user, arg):
+    code = (arg or "").strip().upper().replace(" ", "")
+    if not code:
+        await rt(msg, T(user, "rd_usage"), parse_mode=ParseMode.HTML)
+        return
+    now = time.time()
+    fails = [x for x in ATTEMPTS.get(user, []) if now - x < 600]
+    if len(fails) >= 5:
+        await rt(msg, T(user, "rd_wait"))
+        return
+    c = DATA["codes"].get(code)
+    if not c or c.get("used"):
+        fails.append(now)
+        ATTEMPTS[user] = fails
+        trim(ATTEMPTS, 3000)
+        await rt(msg, T(user, "rd_bad"), parse_mode=ParseMode.HTML)
+        return
+    c["used"] = {"by": user, "t": now}
+    until = grant_premium(user, int(c["days"]))
+    STORE.touch()
+    await rt(msg, T(user, "rd_ok", d=c["days"], until=until_txt(until), lim=lim_txt(user)), parse_mode=ParseMode.HTML)
+
+
+async def cmd_refer(ctx, msg, user):
+    r = DATA["ref"]
+    n, days = (r.get("cnt") or {}).get(str(user), 0), int(CFG.get("ref_days", 1))
+    link = f"https://t.me/{ctx.bot.username}?start=ref_{user}"
+    await rt(msg, f"<b>🎁 {fx(T(user, 'ref_t'))}</b>\n\n" + T(user, "ref_body", days=days, link=cp(link), n=n, d=n * days), parse_mode=ParseMode.HTML)
+
+
+async def cmd_lang(msg, user, arg):
+    a = (arg or "").strip().lower()
+    if a.startswith("default") and is_admin(user):
+        v = "hi" if any(x in a for x in ("hi", "hindi", "hinglish")) else "en"
+        CFG["lang_default"] = v
+        STORE.touch()
+        await rt(msg, f"Default language: <b>{'Hinglish' if v == 'hi' else 'English'}</b>", parse_mode=ParseMode.HTML)
+        return
+    pick = "hi" if a in ("hi", "hindi", "hinglish") else "en" if a in ("en", "english") else ""
+    if pick:
+        DATA["lang"][str(user)] = pick
+        STORE.touch()
+        await rt(msg, T(user, f"lang_set_{pick}"), parse_mode=ParseMode.HTML)
+        return
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("Hindi / Hinglish", callback_data="nx:lg:hi"), InlineKeyboardButton("English", callback_data="nx:lg:en")]])
+    await rt(msg, T(user, "lang_pick"), parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def cmd_summary(update, msg, user, arg):
+    chat = msg.chat.id
+    if msg.chat.type != ChatType.PRIVATE and not await is_group_admin(msg.get_bot(), chat, user):
+        await rt(msg, T(user, "grp_admin"), parse_mode=ParseMode.HTML)
+        return
+    a = (arg or "").strip().lower()
+    cur = (DATA["sumpref"].get(str(chat)) or "off")
+    if a in ("off", "stop", "no"):
+        DATA["sumpref"].pop(str(chat), None)
+        STORE.touch()
+        await rt(msg, T(user, "sum_off"), parse_mode=ParseMode.HTML)
+    elif a in ("daily", "weekly"):
+        DATA["sumpref"][str(chat)] = a
+        STORE.touch()
+        await rt(msg, T(user, "sum_set", m=a.upper(), h=int(CFG.get("sum_hour", 21))), parse_mode=ParseMode.HTML)
+    else:
+        await rt(msg, T(user, "sum_usage", now=cur.upper()), parse_mode=ParseMode.HTML)
+
+
+async def is_group_admin(bot, chat_id, user_id) -> bool:
+    if is_admin(user_id):
+        return True
+    try:
+        cm = await bot.get_chat_member(chat_id, user_id)
+        return getattr(cm, "status", "") in ("administrator", "creator")
+    except Exception as e:
+        log.info("admin check failed: %r", e)
+        return False
+
+
+# ───────────────────────── 14. dispatcher for the new user commands ─────────────────────────
+NEWQ_RE = re.compile(r"^\s*[/!.#]?\s*(?P<c>guild|passes|rankcard|lastseen|trend|bancheck)(?:@\w+)?\s*[:=\-]?\s*(?P<u>\d{5,13})\s*$", re.I)
+NEWU_RE = re.compile(r"^\s*/(?P<c>compare|lang|refer|redeem|summary|ban|bancheck|guild|passes|rankcard|lastseen|trend)(?:@(?P<b>\w+))?(?:\s+(?P<a>.+))?\s*$", re.I | re.S)
+
+
+async def new_cmd(update, ctx, msg, cmd, arg):
+    """Returns after answering (or silently ignoring while the feature is OFF)."""
+    user = update.effective_user.id
+    if not feat_on(FEAT_OF[cmd], user):
+        return
+    if await gate(update, ctx.bot, msg):
+        return
+    if cmd in ("lang", "refer", "redeem", "summary"):
+        if cmd == "lang":
+            await cmd_lang(msg, user, arg)
+        elif cmd == "refer":
+            await cmd_refer(ctx, msg, user)
+        elif cmd == "redeem":
+            if limited(user):
+                await rt(msg, T(user, "lim_t"))
+                return
+            await cmd_redeem(msg, user, arg)
+        else:
+            await cmd_summary(update, msg, user, arg)
+        return
+    if cmd == "compare":
+        if limited(user):
+            await rt(msg, T(user, "lim_t"))
+            return
+        await cmd_compare(update, ctx, msg, user, arg or "")
+        return
+    m = re.search(r"\d{5,13}", arg or "")
+    if not m or len((arg or "").split()) != 1:
+        await rt(msg, T(user, "ban_usage") if cmd == "ban" else T(user, "u_uid", c=cmd), parse_mode=ParseMode.HTML)
+        return
+    if limited(user):
+        await rt(msg, T(user, "lim_t"))
+        return
+    uid = m.group(0)
+    fn = {"ban": cmd_ban, "bancheck": cmd_ban, "guild": cmd_guild, "passes": cmd_passes, "rankcard": cmd_rankcard,
+          "lastseen": cmd_lastseen, "trend": cmd_trend}[cmd]
+    await fn(msg, user, uid)
+
+
+async def nx_cb(q, val):
+    """Callbacks of the new features (language buttons)."""
+    kind, _, rest = val.partition(":")
+    if kind == "lg" and rest in ("hi", "en"):
+        user = q.from_user.id
+        DATA["lang"][str(user)] = rest
+        STORE.touch()
+        await q.answer("OK")
+        try:
+            await q.message.edit_text(bq(T(user, f"lang_set_{rest}")), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
+    await q.answer()
+
+
+# ───────────────────────── 15. admin side: API, features, codes, top UIDs, channels ─────────────────────────
+ADM_RE = re.compile(r"^\s*/(?P<c>setapi|setapikey|setapimode|apiinfo|testapi|gencode|codes|delcode|topuids|features|feature|setpassfield|setbanfield|"
+                    r"addadmin|rmadmin|admins|refdays|refmax|grouplimit|milestone|dailystats|storesend|sumhour|onlineidle|addchan|delchan|chanlist)"
+                    r"(?:@(?P<b>\w+))?(?:\s+(?P<a>.+))?\s*$", re.I | re.S)
+OWNER_ONLY2 = {"addadmin", "rmadmin", "admins", "refdays", "refmax", "grouplimit", "milestone", "dailystats", "storesend", "sumhour", "onlineidle",
+               "addchan", "delchan", "chanlist"}
+
+
+def api_info_text() -> str:
+    st = DATA.get("api_state") or {}
+    tm = lambda x: tss(x) if x else "—"  # noqa: E731
+    src = "Telegram (/setapi)" if CFG.get("api_url") else "default (env / code)"
+    ksrc = "Telegram (/setapikey)" if CFG.get("api_key") else ("env INFO_API_KEY" if os.getenv("INFO_API_KEY") else "—")
+    return ("<b>API INFO</b>\n\n"
+            f"├ URL: {cp(api_url() or '—')}\n├ URL source: {esc(src)}\n"
+            f"├ Key: {cp(mask(api_key()))} ({esc(ksrc)})\n├ Key mode: {cp(CFG.get('api_mode') or 'auto')}\n"
+            f"├ Last OK: {esc(tm(st.get('ok_at')))}\n├ Last fail: {esc(tm(st.get('fail_at')))} {('· ' + esc(st.get('last_err', ''))) if st.get('last_err') else ''}\n"
+            f"├ Fails in a row: <b>{st.get('fails', 0)}</b> · total {DATA['stats'].get('api_fail', 0)}\n"
+            f"├ Pass field: {cp(CFG.get('pass_path') or 'auto')} · Ban field: {cp(CFG.get('ban_path') or 'auto')}\n"
+            "└ <code>/setapi &lt;url&gt;</code> · <code>/setapikey &lt;key&gt;</code> · <code>/setapimode auto|bearer|header:Name|query:name</code> · <code>/testapi [uid]</code>\n"
+            "\nURL can contain <code>{uid}</code>, e.g. https://x.com/info/{uid}. Without it the bot adds <code>?uid=</code>.")
+
+
+async def test_api(uid) -> str:
+    t0 = time.time()
+    try:
+        r = await api_raw(uid, timeout=20, nocache=True)
+    except ApiConfigError as e:
+        return f"<b>TEST API</b>\n\n❌ {esc(str(e))}. Use <code>/setapi &lt;url&gt;</code>"
+    except Exception as e:
+        return f"<b>TEST API</b>\n\n❌ API down hai: {esc(why(e))}\n{esc(repr(e)[:200])}"
+    ms = int((time.time() - t0) * 1000)
+    lines = [f"├ HTTP: <b>{r.status_code}</b> · {ms} ms"]
+    hint = ""
+    if r.status_code in (401, 403):
+        hint = "API key rejected → check <code>/setapikey</code> or <code>/setapimode</code>."
+    elif r.status_code == 429:
+        hint = "Rate limited by the API."
+    elif r.status_code >= 400:
+        hint = "Wrong URL or that UID does not exist."
+    js = None
+    try:
+        js = r.json()
+        lines.append("├ JSON: <b>yes</b>")
+    except Exception:
+        lines.append("├ JSON: <b>NO</b> (the API did not return JSON)")
+    if isinstance(js, dict):
+        b = js.get("basic_info")
+        lines.append(f"├ basic_info: <b>{'yes' if b else 'MISSING'}</b>" + (f" · {esc(clean(b.get('nickname')))} · Lv {b.get('level')}" if isinstance(b, dict) else ""))
+        lines.append(f"├ Top-level keys: {esc(', '.join(list(js)[:14]))}")
+        items, path = find_passes(js)
+        lines.append(f"├ Booyah pass list: <b>{len(items)}</b> found" + (f" at {cp(path)}" if path else " (none detected)"))
+        bv = find_ban(js)
+        lines.append(f"└ Ban field: <b>{'not in API' if bv is None else ('banned' if bv else 'not banned')}</b>")
+    ok = r.status_code < 400 and isinstance(js, dict) and bool(js.get("basic_info"))
+    return f"<b>TEST API</b> · UID {cp(uid)}\n\n{'✅ API works' if ok else '⚠️ API answered but something is off'}\n" + "\n".join(lines) + (f"\n\n{hint}" if hint else "")
+
+
+def feat_set(name, on):
+    CFG.setdefault("feat", {})[name] = bool(on)
+
+
+async def admin_cmd(update, ctx, msg, cmd, arg):
+    bot, user = ctx.bot, update.effective_user.id
+    arg = (arg or "").strip()
+    a = arg.split()
+    owner = is_owner(user)
+
+    async def say(txt, kb=None):
+        await rt(msg, txt, add=False, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    async def save():
+        STORE.touch()
+        await STORE.save()
+
+    if cmd in OWNER_ONLY2 and not owner:
+        return
+    if cmd == "setapi":
+        if arg.lower() in ("reset", "default"):
+            CFG["api_url"] = ""
+        elif re.match(r"^https?://\S+$", arg):
+            CFG["api_url"] = arg
+        else:
+            await say("Usage: <code>/setapi https://your-api.com/info</code>\n(or with <code>{uid}</code> in the URL) · <code>/setapi reset</code>")
+            return
+        PLAYER_CACHE.clear()
+        DATA["api_state"]["fails"] = 0
+        await save()
+        await say(f"<b>API URL SET</b>\n\n{cp(api_url())}\nTry <code>/testapi</code>")
+    elif cmd == "setapikey":
+        if not arg:
+            await say("Usage: <code>/setapikey &lt;key&gt;</code> · <code>/setapikey off</code>\nYour message is deleted right after for safety.")
+            return
+        CFG["api_key"] = "" if arg.lower() in ("off", "remove", "none", "reset") else arg
+        PLAYER_CACHE.clear()
+        await save()
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        await bot.send_message(msg.chat.id, bq(f"<b>API KEY {'REMOVED' if not CFG['api_key'] else 'SET'}</b>\n\n{cp(mask(api_key()))}\nMode: {cp(CFG.get('api_mode') or 'auto')}\nTry <code>/testapi</code>"), parse_mode=ParseMode.HTML)
+    elif cmd == "setapimode":
+        m = arg.strip()
+        if m.lower() in ("auto", "bearer") or re.match(r"^(header|query):\S+$", m, re.I):
+            CFG["api_mode"] = m if ":" in m else m.lower()
+            await save()
+        await say(f"<b>API KEY MODE</b>\n\n{cp(CFG.get('api_mode') or 'auto')}\n"
+                  "<code>auto</code> sends the key as header X-API-Key + Bearer + ?key= + ?api_key=\n<code>bearer</code> · <code>header:x-token</code> · <code>query:apikey</code>")
+    elif cmd == "apiinfo":
+        await say(api_info_text())
+    elif cmd == "testapi":
+        uid = a[0] if a and UID_RE.match(a[0]) else (CFG.get("test_uid") or next(iter(PLAYER_CACHE), "1"))
+        await action(msg, ChatAction.TYPING)
+        await say(await test_api(uid))
+    elif cmd == "setpassfield" or cmd == "setbanfield":
+        key = "pass_path" if cmd == "setpassfield" else "ban_path"
+        if arg:
+            CFG[key] = "" if arg.lower() in ("auto", "reset", "off") else arg
+            await save()
+        await say(f"<b>{cmd.upper()}</b>\n\nNow: {cp(CFG.get(key) or 'auto')}\n<code>/{cmd} basic_info.some_field</code> · <code>/{cmd} auto</code>\nDots go into objects, e.g. <code>profile_info.passes</code>")
+    elif cmd == "gencode":
+        if not a or not a[0].isdigit() or not 1 <= int(a[0]) <= 3650:
+            await say("Usage: <code>/gencode &lt;days&gt; [how many 1-20]</code>\nExample: <code>/gencode 7 5</code>")
+            return
+        n = int(a[1]) if len(a) > 1 and a[1].isdigit() else 1
+        n = max(1, min(n, 20))
+        codes = []
+        for _ in range(n):
+            c = gen_code()
+            DATA["codes"][c] = {"days": int(a[0]), "by": user, "t": time.time(), "used": None}
+            codes.append(c)
+        await save()
+        await say(f"<b>REDEEM CODES</b> · {a[0]} day(s) each\n\n" + "\n".join(cp(c) for c in codes) + "\n\nUsers send <code>/redeem CODE</code> (switch the <b>redeem</b> feature ON in /features).")
+    elif cmd == "codes":
+        unused = [(c, r) for c, r in DATA["codes"].items() if not r.get("used")]
+        used = len(DATA["codes"]) - len(unused)
+        body = "\n".join(f"{cp(c)} · {r['days']}d" for c, r in unused[:40]) or "No unused codes."
+        await say(f"<b>CODES</b> · unused {len(unused)} · used {used}\n\n{body}\n\n<code>/delcode CODE</code>")
+    elif cmd == "delcode":
+        if a and DATA["codes"].pop(a[0].upper(), None) is not None:
+            await save()
+            await say(f"<b>CODE DELETED</b>\n\n{cp(a[0].upper())}")
+        else:
+            await say("Usage: <code>/delcode CODE</code>")
+    elif cmd == "topuids":
+        n = int(a[0]) if a and a[0].isdigit() else 10
+        n = max(1, min(n, 50))
+        rows = sorted(DATA["top"].items(), key=lambda kv: -kv[1])[:n]
+        if not rows:
+            await say("<b>TOP SEARCHED UIDS</b>\n\nNo searches yet.")
+            return
+        lines = []
+        for i, (u, c) in enumerate(rows, 1):
+            hit = PLAYER_CACHE.get(u)
+            nm = clean(((hit[1] if hit else {}).get("basic_info") or {}).get("nickname")) if hit else ""
+            lines.append(f"{i}. {cp(u)} — <b>{c}</b> searches" + (f" · {esc(nm)}" if nm else ""))
+        await say(f"<b>TOP SEARCHED UIDS</b>\n\n" + "\n".join(lines))
+    elif cmd == "features":
+        text, kb = features_view()
+        await say(text, kb if owner else None)
+    elif cmd == "feature":
+        if len(a) == 2 and a[1].lower() in ("on", "off") and (a[0].lower() == "all" or a[0].lower() in FEAT):
+            names = [k for k, _, _, fut in FEATURES if not fut] if a[0].lower() == "all" else [a[0].lower()]
+            for k in names:
+                if not FEAT[k][2]:
+                    feat_set(k, a[1].lower() == "on")
+            await save()
+            bg_task(refresh_commands(bot))
+            await say(f"<b>FEATURE {esc(a[0].upper())}</b> → <b>{a[1].upper()}</b>")
+        else:
+            await say("Usage: <code>/feature compare on</code> · <code>/feature all off</code>\nNames: " + ", ".join(cp(k) for k, _, _, f in FEATURES if not f))
+    elif cmd in ("addadmin", "rmadmin"):
+        t = _target_id(msg, a)
+        if not t:
+            await say(f"Usage: <code>/{cmd} &lt;user id&gt;</code> (or reply). Admins can use the API, code, top-UID and feature commands.")
+            return
+        adm = [int(x) for x in DATA["admins"]]
+        if cmd == "addadmin" and t not in adm and not is_owner(t):
+            adm.append(t)
+        elif cmd == "rmadmin" and t in adm:
+            adm.remove(t)
+        DATA["admins"] = adm
+        await save()
+        await say(f"<b>ADMINS</b>\n\n" + ("\n".join(f"{cp(x)} · {esc(uname(x))}" for x in adm) or "none"))
+    elif cmd == "admins":
+        adm = DATA["admins"]
+        await say("<b>ADMINS</b>\n\n" + ("\n".join(f"{cp(x)} · {esc(uname(x))}" for x in adm) or "none") + "\n<code>/addadmin &lt;id&gt;</code> · <code>/rmadmin &lt;id&gt;</code>")
+    elif cmd in ("refdays", "refmax", "grouplimit", "sumhour", "onlineidle"):
+        key = {"refdays": "ref_days", "refmax": "ref_max", "grouplimit": "group_limit", "sumhour": "sum_hour", "onlineidle": "online_idle"}[cmd]
+        lo, hi = {"refdays": (0, 365), "refmax": (0, 10000), "grouplimit": (0, 100), "sumhour": (0, 23), "onlineidle": (60, 7200)}[cmd]
+        if a and a[0].isdigit() and lo <= int(a[0]) <= hi:
+            CFG[key] = int(a[0])
+            await save()
+        await say(f"<b>{cmd.upper()}</b>\n\nNow: <b>{CFG[key]}</b>\n<code>/{cmd} &lt;{lo}-{hi}&gt;</code>")
+    elif cmd == "milestone":
+        k = a[0].lower() if a else ""
+        nums = [int(x) for x in a[1:] if x.isdigit()]
+        if k in ("levels", "likes") and nums:
+            CFG["ms_levels" if k == "levels" else "ms_likes"] = sorted(set(nums))[:20]
+            await save()
+        await say(f"<b>MILESTONES</b>\n\nLevels: {cp(', '.join(map(str, CFG['ms_levels'])))}\nLikes: {cp(', '.join(map(str, CFG['ms_likes'])))}\n"
+                  "<code>/milestone levels 70 80 90</code> · <code>/milestone likes 20000 50000</code>")
+    elif cmd == "storesend":
+        if a and a[0].lower() in ("on", "off"):
+            CFG["store_send"] = a[0].lower() == "on"
+            await save()
+        elif a and a[0].lower() == "now":
+            await STORE.save()
+            await STORE.send_to_owner(bot, force=True)
+        elif a and a[0].isdigit() and 1 <= int(a[0]) <= 168:
+            CFG["store_hours"] = int(a[0])
+            await save()
+        await say(f"<b>STORE.PY AUTO-SEND</b>\n\n{'ON' if CFG.get('store_send', True) else 'OFF'} · every <b>{CFG.get('store_hours', 6)}</b> h (only if data changed) and when the bot stops.\n<code>/storesend now</code> · <code>/storesend 3</code> · <code>/storesend off</code>")
+    elif cmd == "dailystats":
+        if a and a[0].lower() in ("on", "off"):
+            CFG["dstats"] = a[0].lower() == "on"
+            await save()
+        await say(f"<b>DAILY STATS MESSAGE</b>\n\n{'ON' if CFG.get('dstats') else 'OFF'} — every morning ({int(CFG.get('stats_hour', 8))}:00 IST) you get users, searches and API failures.\n<code>/dailystats on</code> · <code>/dailystats off</code>")
+    elif cmd == "addchan":
+        if not a:
+            await say("Usage: <code>/addchan @channel</code> or <code>/addchan -1001234567890</code> [bot no.]\nMake the bot an <b>admin</b> of that channel first. A second bot: put its token in env <code>EXTRA_BOT_TOKENS</code> and give its number (1, 2 ...).")
+            return
+        bi = int(a[1]) if len(a) > 1 and a[1].isdigit() else 0
+        try:
+            xb = bot if bi == 0 else await extra_bot(bi)
+            ch = await xb.get_chat(a[0] if not re.fullmatch(r"-?\d+", a[0]) else int(a[0]))
+        except Exception as e:
+            await say(f"Couldn't open that chat: {esc(why(e))}\n{esc(repr(e)[:160])}")
+            return
+        DATA["chats"][str(ch.id)] = {"type": str(ch.type), "title": ch.title or ch.username or str(ch.id), "bot": bi, "on": True, "t": time.time()}
+        await save()
+        await say(f"<b>CHAT ADDED</b>\n\n{esc(ch.title or '')} · {cp(ch.id)} · {esc(str(ch.type))} · bot #{bi}\nBroadcasts now go there too.")
+    elif cmd == "delchan":
+        if a and DATA["chats"].pop(a[0], None) is not None:
+            await save()
+            await say(f"<b>CHAT REMOVED</b>\n\n{cp(a[0])}")
+        else:
+            await say("Usage: <code>/delchan &lt;chat id&gt;</code> (see /chanlist)")
+    elif cmd == "chanlist":
+        ch = DATA["chats"]
+        body = "\n".join(f"{'✅' if r.get('on', True) else '⬜'} {esc(r.get('title', ''))} · {cp(c)} · {esc(r.get('type', ''))} · bot #{r.get('bot', 0)}" for c, r in ch.items()) or "None yet."
+        extra = f"\nExtra bots configured: <b>{len(EXTRA_TOKENS)}</b> (env EXTRA_BOT_TOKENS)"
+        await say(f"<b>BROADCAST CHATS ({len(ch)})</b>\nGroups/channels where the bot is added are saved automatically.\n\n{body}{extra}\n\n<code>/addchan @channel [bot no.]</code> · <code>/delchan &lt;id&gt;</code>")
+
+
+# ───────────────────────── 16. broadcast: every message type, users + groups + channels (+ extra bots) ─────────────────────────
+EXTRA_TOKENS = [x.strip() for x in os.getenv("EXTRA_BOT_TOKENS", "").split(",") if x.strip()]
+_EXTRA: dict = {}
+
+
+async def extra_bot(i):
+    """Second (third ...) bot that also sits in some channel. Token comes from env EXTRA_BOT_TOKENS (not from the data file)."""
+    if i < 1 or i > len(EXTRA_TOKENS):
+        raise ValueError(f"no extra bot #{i} (EXTRA_BOT_TOKENS has {len(EXTRA_TOKENS)})")
+    if i not in _EXTRA:
+        from telegram import Bot
+
+        b = Bot(EXTRA_TOKENS[i - 1])
+        await b.initialize()
+        _EXTRA[i] = b
+    return _EXTRA[i]
+
+
+def note_chat(chat, bot_idx=0):
+    if chat is None or str(chat.type) not in ("group", "supergroup", "channel"):
+        return
+    r = DATA["chats"].get(str(chat.id))
+    if r is None:
+        DATA["chats"][str(chat.id)] = {"type": str(chat.type), "title": chat.title or chat.username or str(chat.id), "bot": bot_idx, "on": True, "t": time.time()}
+        STORE.touch()
+    elif chat.title and r.get("title") != chat.title:
+        r["title"] = chat.title
+        STORE.touch()
+
+
+def shift_entities(ents, cut):
+    out = []
+    for e in ents or []:
+        if e.offset >= cut:
+            out.append(MessageEntity(type=e.type, offset=e.offset - cut, length=e.length, url=e.url, user=e.user,
+                                     language=e.language, custom_emoji_id=e.custom_emoji_id))
+    return out
+
+
+async def resend(main, xb, chat_id, src, caption, ents, cache):
+    """A different bot cannot copy_message, so the content is downloaded once and uploaded again."""
+    if src.text:
+        return await xb.send_message(chat_id, src.text_html, parse_mode=ParseMode.HTML)
+    if caption is not None:
+        kw = {"caption": caption, "caption_entities": ents or None}
+    elif src.caption:
+        kw = {"caption": src.caption_html, "parse_mode": ParseMode.HTML}
+    else:
+        kw = {}
+    for attr, fn, cap in (("photo", "send_photo", True), ("video", "send_video", True), ("document", "send_document", True),
+                          ("audio", "send_audio", True), ("voice", "send_voice", True), ("animation", "send_animation", True),
+                          ("sticker", "send_sticker", False), ("video_note", "send_video_note", False)):
+        obj = getattr(src, attr, None)
+        if not obj:
+            continue
+        obj = obj[-1] if isinstance(obj, (list, tuple)) else obj
+        if obj.file_id not in cache:
+            cache[obj.file_id] = bytes(await (await main.get_file(obj.file_id)).download_as_bytearray())
+        return await getattr(xb, fn)(chat_id, cache[obj.file_id], **(kw if cap else {}))
+    raise ValueError("this message type can't be sent through another bot")
+
+
+async def do_broadcast2(bot, owner_chat, kind="all", text=None, src=None, caption=None, ents=None):
+    targets = []
+    if kind in ("all", "users"):
+        targets += [("users", int(u), 0) for u, r in DATA["users"].items() if r.get("dm") and int(u) not in DATA["bans"]]
+    if kind in ("all", "chats"):
+        targets += [("chats", int(c), int(r.get("bot", 0))) for c, r in DATA["chats"].items() if r.get("on", True)]
+    ok, bad, failed, cache = {"users": 0, "chats": 0}, {"users": 0, "chats": 0}, [], {}
+    for typ, cid, bi in targets:
+        for attempt in range(3):
+            try:
+                if bi:
+                    xb = await extra_bot(bi)
+                    if src is not None:
+                        await resend(bot, xb, cid, src, caption, ents, cache)
+                    else:
+                        await xb.send_message(cid, bq(text), parse_mode=ParseMode.HTML)
+                elif src is not None:
+                    kw = {} if caption is None else {"caption": caption, "caption_entities": ents or None}
+                    await bot.copy_message(cid, src.chat.id, src.message_id, **kw)
+                else:
+                    try:
+                        await bot.send_message(cid, bq(text), parse_mode=ParseMode.HTML)
+                    except Exception as e:
+                        if isinstance(e, (Forbidden, RetryAfter)):
+                            raise
+                        await bot.send_message(cid, bq(esc(re.sub(r"<[^>]+>", "", text))), parse_mode=ParseMode.HTML)
+                ok[typ] += 1
+                break
+            except RetryAfter as e:
+                await asyncio.sleep(min(float(getattr(e, "retry_after", 3)), 30))
+            except Forbidden:
+                if typ == "users":
+                    (DATA["users"].get(str(cid)) or {})["dm"] = False
+                else:
+                    failed.append(f"{(DATA['chats'].get(str(cid)) or {}).get('title', cid)} (bot removed / not admin)")
+                bad[typ] += 1
+                break
+            except Exception as e:
+                if typ == "chats":
+                    failed.append(f"{(DATA['chats'].get(str(cid)) or {}).get('title', cid)} ({why(e)})")
+                bad[typ] += 1
+                break
+        await asyncio.sleep(0.05)
+    STORE.touch()
+    lines = [f"├ Users: sent <b>{ok['users']}</b> · failed <b>{bad['users']}</b>",
+             f"├ Groups / channels: sent <b>{ok['chats']}</b> · failed <b>{bad['chats']}</b>"]
+    lines.append("└ " + ("Failed: " + esc(", ".join(failed[:6])) if failed else "No chat errors"))
+    try:
+        await bot.send_message(owner_chat, bq("<b>BROADCAST DONE</b>\n\n" + "\n".join(lines)), parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+
+def bc_counts(kind):
+    u = sum(1 for r in DATA["users"].values() if r.get("dm")) if kind in ("all", "users") else 0
+    c = sum(1 for r in DATA["chats"].values() if r.get("on", True)) if kind in ("all", "chats") else 0
+    return u, c
+
+
+def bc_flags(arg):
+    kind = "all"
+    arg = (arg or "").strip()
+    while arg.startswith("-"):
+        tok, _, rest = arg.partition(" ")
+        if tok.lower() in ("-u", "-users"):
+            kind = "users"
+        elif tok.lower() in ("-c", "-g", "-chats", "-groups", "-channels"):
+            kind = "chats"
+        elif tok.lower() == "-a":
+            kind = "all"
+        else:
+            break
+        arg = rest.strip()
+    return kind, arg
+
+
+async def broadcast_cmd(ctx, msg, arg):
+    bot = ctx.bot
+    kind, text = bc_flags(arg)
+    src = getattr(msg, "reply_to_message", None)
+
+    async def say(t, kb=None):
+        await rt(msg, t, add=False, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    if not text and not src:
+        PENDING_BC.clear()
+        PENDING_BC.update({"kind": kind, "t": time.time(), "owner": msg.from_user.id})
+        await say("<b>BROADCAST</b>\n\nNow send me what you want to broadcast: <b>text, photo, video, sticker, voice, file, GIF, poll ...</b> any message.\n"
+                  "I'll show it back and ask who gets it. /cancel to stop.\n\n"
+                  "<i>Other ways:</i> <code>/broadcast text</code> · reply to any message with <code>/broadcast</code> · send a photo/video with the caption <code>/broadcast your caption</code>\n"
+                  "Flags: <code>-u</code> users only · <code>-c</code> groups &amp; channels only")
+        return
+    u, c = bc_counts(kind)
+    bg_task(do_broadcast2(bot, msg.chat.id, kind, text=text if text else None, src=None if text else src))
+    await say(f"<b>BROADCAST STARTED</b>\n\nSending to {u} users + {c} groups/channels. I'll tell you when it's done.")
+
+
+async def extra_router(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Group 1 (runs next to the normal router): remembers groups/channels for broadcasts, catches the owner's
+    next message after /broadcast, and handles 'photo + caption /broadcast'."""
+    try:
+        chat, msg, user = update.effective_chat, update.effective_message, update.effective_user
+        if chat is not None and str(chat.type) in ("group", "supergroup", "channel"):
+            note_chat(chat)
+        if not msg or not user or not is_owner(user.id) or str(chat.type) != "private":
+            return
+        cap = msg.caption or ""
+        if not msg.text and re.match(r"^/broadcast(@\w+)?(\s|$)", cap, re.I):  # media + caption command
+            body = re.sub(r"^/broadcast(@\w+)?", "", cap, flags=re.I).lstrip()
+            kind, rest = bc_flags(body)
+            cut = len(cap[: cap.rindex(rest)].encode("utf-16-le")) // 2 if rest and rest in cap else len(cap.encode("utf-16-le")) // 2
+            ents = shift_entities(msg.caption_entities, cut)
+            u, c = bc_counts(kind)
+            bg_task(do_broadcast2(ctx.bot, msg.chat.id, kind, src=msg, caption=rest, ents=ents))
+            await rt(msg, f"<b>BROADCAST STARTED</b>\n\nSending to {u} users + {c} groups/channels.", add=False, parse_mode=ParseMode.HTML)
+            return
+        if msg.text and msg.text.strip().lower().startswith("/cancel"):
+            if PENDING_BC:
+                PENDING_BC.clear()
+                await rt(msg, "Broadcast cancelled.", add=False)
+            return
+        if PENDING_BC and PENDING_BC.get("owner") == user.id and not PENDING_BC.get("msg") and not (msg.text and msg.text.startswith("/")):
+            if time.time() - PENDING_BC.get("t", 0) > 900:
+                PENDING_BC.clear()
+                return
+            PENDING_BC["msg"] = msg
+            u, c = bc_counts(PENDING_BC["kind"])
+            try:
+                await ctx.bot.copy_message(msg.chat.id, msg.chat.id, msg.message_id)  # preview
+            except Exception:
+                pass
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"Everyone ({u + bc_counts('chats')[1] if PENDING_BC['kind'] == 'all' else u + c})", callback_data="ow:bc:" + PENDING_BC["kind"])],
+                [InlineKeyboardButton(f"Users only ({bc_counts('users')[0]})", callback_data="ow:bc:users"),
+                 InlineKeyboardButton(f"Groups & channels ({bc_counts('chats')[1]})", callback_data="ow:bc:chats")],
+                [InlineKeyboardButton("Cancel", callback_data="ow:bc:no")],
+            ])
+            await rt(msg, "<b>SEND THIS?</b>\n\nThat's the preview above. Who should get it?", add=False, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception as e:
+        log.warning("extra router error: %r", e)
+
+
+async def my_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Bot added to / removed from a group or channel (or a user blocked / unblocked the bot)."""
+    try:
+        cm = update.my_chat_member
+        if not cm:
+            return
+        chat, new = cm.chat, str(getattr(cm.new_chat_member, "status", ""))
+        if str(chat.type) == "private":
+            r = DATA["users"].get(str(chat.id))
+            if r is not None:
+                r["dm"] = new not in ("kicked", "left")
+                STORE.touch()
+            return
+        if new in ("member", "administrator"):
+            note_chat(chat)
+        elif new in ("left", "kicked"):
+            if DATA["chats"].pop(str(chat.id), None) is not None:
+                STORE.touch()
+    except Exception as e:
+        log.info("my_chat_member skipped: %r", e)
+
+
+# ───────────────────────── 17. FUTURE (structure only - NOT built yet, as requested) ─────────────────────────
+# These need a DIFFERENT API than the profile API. Nothing below is reachable from any command or menu.
+# When you have the APIs: put their URLs in CFG (api_guild_url / api_match_url - /setapi-style commands can be added the same way
+# as api_url), implement the functions, add the commands in new_cmd(), and flip the entries in FEATURES from future=True to False.
+async def fetch_guild_members(guild_id):
+    """FUTURE: list of members of a guild  -> [{uid, name, level, role, last_login}]  (needs a guild-members API)."""
+    raise NotImplementedError("guild member list needs a separate API")
+
+
+async def search_guild(name):
+    """FUTURE: guild search by name  -> [{guild_id, name, level, members}]  (needs a guild-search API)."""
+    raise NotImplementedError("guild search needs a separate API")
+
+
+async def fetch_match_stats(uid, mode="all"):
+    """FUTURE: recent matches / K/D of a player -> {matches, kills, deaths, kd, win_rate, recent: [...]}  (needs a match-stats API)."""
+    raise NotImplementedError("match stats / K-D need a separate API")
+
+
+# ───────────────────────── 18. /help additions (only what is switched ON) ─────────────────────────
+FEAT_HELP = {
+    "compare": "/compare &lt;uid1&gt; &lt;uid2&gt; — two players side by side, with a winner",
+    "ban": "/ban &lt;uid&gt; — Banned / Not Banned / Unknown",
+    "guild": "/guild &lt;uid&gt; — full guild card",
+    "passes": "/passes &lt;uid&gt; — every owned Booyah Pass",
+    "rankcard": "/rankcard &lt;uid&gt; — rank card image",
+    "lastseen": "/lastseen &lt;uid&gt; — last login &amp; how old the account is",
+    "trend": "/trend &lt;uid&gt; — likes &amp; level chart",
+    "infodiff": "/info — now also shows what changed since you last looked",
+    "inline": "Inline: type @{bot} &lt;uid&gt; in any chat",
+    "summary": "/summary daily|weekly|off — one summary instead of a ping on every change",
+    "online": "Tracking: login / offline alerts",
+    "milestone": "Tracking: milestone alerts (level / likes)",
+    "rankup": "Tracking: rank-up alerts",
+    "grouptrack": "Group admins can use /track inside their group",
+    "referral": "/refer — invite friends, get free premium days",
+    "redeem": "/redeem &lt;CODE&gt; — activate a premium code",
+    "lang": "/lang — Hindi/Hinglish or English",
+}
+
+
+def feature_help(user) -> str:
+    lines = []
+    for k, _, _, fut in FEATURES:
+        if fut or k not in FEAT_HELP or not feat_on(k, user):
+            continue
+        off = is_admin(user) and not (CFG.get("feat") or {}).get(k)
+        lines.append("• " + FEAT_HELP[k].replace("{bot}", BOT_USER or "bot") + (" <i>(OFF for users)</i>" if off else ""))
+    if not lines:
+        return ""
+    return f"\n\n<b>{fx('More')}</b>\n" + "\n".join(lines)
 
 
 # ───────────────────────── main ─────────────────────────
@@ -3392,20 +5704,30 @@ OWNER_COMMANDS = [
 
 
 async def post_init(app):
-    global BOT_USER
+    global BOT_USER, BOT_REF
     BOT_USER = app.bot.username or ""
+    BOT_REF = app.bot
     await STORE.load()
     await tstore_load()
+    app.bot_data["summary_task"] = asyncio.create_task(summary_loop(app))
+    app.bot_data["dstats_task"] = asyncio.create_task(dstats_loop(app))
+    if STORE.last_error:
+        await owner_alert(app.bot, f"Storage: {esc(STORE.last_error)}", key="store", secs=10)
     app.bot_data["track_task"] = asyncio.create_task(track_loop(app))
     app.bot_data["store_task"] = asyncio.create_task(store_loop())
     app.bot_data["premium_task"] = asyncio.create_task(premium_loop(app))
-    try:
-        await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
-        from telegram import BotCommandScopeChat  # the owner also sees the admin commands in their menu
+    await refresh_commands(app.bot)  # menu = normal commands + the new ones that are switched ON (owner also sees admin commands)
 
-        await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS + OWNER_COMMANDS], scope=BotCommandScopeChat(OWNER_ID))
+
+async def post_shutdown(app):
+    """Bot is stopping (redeploy / restart): write everything and push the remote copy one last time."""
+    try:
+        await STORE.save()
+        await STORE.tg_push()
+        if CFG.get("store_send", True):
+            await STORE.send_to_owner(app.bot)
     except Exception as e:
-        log.warning("set_my_commands failed: %r", e)
+        log.warning("final save failed: %r", e)
 
 
 async def on_error(update, ctx):
@@ -3431,6 +5753,7 @@ def main():
         .write_timeout(30)
         .pool_timeout(20)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
     app.add_error_handler(on_error)
@@ -3438,6 +5761,9 @@ def main():
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CallbackQueryHandler(on_cb))
     app.add_handler(MessageHandler(filters.TEXT, router))
+    app.add_handler(InlineQueryHandler(inline_query))
+    app.add_handler(ChatMemberHandler(my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.ALL, extra_router), group=1)  # broadcast capture + remembers groups/channels
     log.info("Bot started")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
